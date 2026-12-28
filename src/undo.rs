@@ -112,7 +112,9 @@ impl UndoManager {
                             event.map(|e| DiffEvent::from(loro::event::DiffEvent::from(e))),
                         )
                     };
-                    let meta = on_push.call(args, |m| m.extract::<UndoItemMeta>()).unwrap();
+                    let meta = on_push
+                        .call(args, |m| Ok(m.extract::<UndoItemMeta>()?))
+                        .unwrap();
                     loro::undo::UndoItemMeta::from(meta)
                 })))
         });
@@ -201,21 +203,21 @@ impl UndoManager {
     }
 }
 
-#[pyclass(eq, eq_int)]
+#[pyclass(eq, eq_int, from_py_object)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UndoOrRedo {
     Undo,
     Redo,
 }
 
-#[pyclass(get_all)]
+#[pyclass(get_all, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct UndoItemMeta {
     pub value: LoroValue,
     pub cursors: Vec<CursorWithPos>,
 }
 
-#[pyclass(get_all)]
+#[pyclass(get_all, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct CursorWithPos {
     pub cursor: Cursor,
