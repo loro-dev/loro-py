@@ -1,5 +1,6 @@
 use pyo3::prelude::*;
 
+use crate::gil::{core, quick, Callback};
 use crate::{
     container::Cursor,
     doc::{AbsolutePosition, CounterSpan, LoroDoc},
@@ -14,129 +15,133 @@ pub fn register_class(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-#[pyclass]
-pub struct UndoManager(loro::UndoManager);
+#[pyclass(frozen)]
+pub struct UndoManager(loro::InnerUndoManager);
 
 #[pymethods]
 impl UndoManager {
     /// Create a new UndoManager.
     #[new]
     pub fn new(doc: &LoroDoc) -> Self {
-        Self(loro::UndoManager::new(&doc.doc))
+        // The inner manager takes `&self`, so threads can share it while the GIL is
+        // released. `loro::UndoManager` needs `&mut self` and also sets this limit.
+        core(|| {
+            let undo = loro::InnerUndoManager::new(doc.doc.inner());
+            undo.set_max_undo_steps(100);
+            Self(undo)
+        })
     }
 
     /// Undo the last change made by the peer.
-    pub fn undo(&mut self) -> PyLoroResult<bool> {
-        Ok(self.0.undo()?)
+    pub fn undo(&self) -> PyLoroResult<bool> {
+        Ok(core(|| self.0.undo())?)
     }
 
     /// Redo the last change made by the peer.
-    pub fn redo(&mut self) -> PyLoroResult<bool> {
-        Ok(self.0.redo()?)
+    pub fn redo(&self) -> PyLoroResult<bool> {
+        Ok(core(|| self.0.redo())?)
     }
 
     /// How many times the undo manager can undo.
     pub fn undo_count(&self) -> usize {
-        self.0.undo_count()
+        quick(|| self.0.undo_count())
     }
 
     /// How many times the undo manager can redo.
     pub fn redo_count(&self) -> usize {
-        self.0.redo_count()
+        quick(|| self.0.redo_count())
     }
 
     /// Record a new checkpoint.
-    pub fn record_new_checkpoint(&mut self) -> PyLoroResult<()> {
-        Ok(self.0.record_new_checkpoint()?)
+    pub fn record_new_checkpoint(&self) -> PyLoroResult<()> {
+        Ok(core(|| self.0.record_new_checkpoint())?)
     }
 
     /// Whether the undo manager can undo.
     pub fn can_undo(&self) -> bool {
-        self.0.can_undo()
+        quick(|| self.0.can_undo())
     }
 
     /// Whether the undo manager can redo.
     pub fn can_redo(&self) -> bool {
-        self.0.can_redo()
+        quick(|| self.0.can_redo())
     }
 
     /// If a local event's origin matches the given prefix, it will not be recorded in the
     /// undo stack.
-    pub fn add_exclude_origin_prefix(&mut self, prefix: &str) {
-        self.0.add_exclude_origin_prefix(prefix)
+    pub fn add_exclude_origin_prefix(&self, prefix: &str) {
+        core(|| self.0.add_exclude_origin_prefix(prefix))
     }
 
     /// Set the maximum number of undo steps. The default value is 100.
-    pub fn set_max_undo_steps(&mut self, size: usize) {
-        self.0.set_max_undo_steps(size)
+    pub fn set_max_undo_steps(&self, size: usize) {
+        core(|| self.0.set_max_undo_steps(size))
     }
 
     /// Set the maximum bytes kept across the undo and redo stacks.
-    pub fn set_max_undo_bytes(&mut self, max_bytes: usize) {
-        self.0.set_max_undo_bytes(max_bytes)
+    pub fn set_max_undo_bytes(&self, max_bytes: usize) {
+        core(|| self.0.set_max_undo_bytes(max_bytes))
     }
 
     /// Get the maximum retained bytes across the undo and redo stacks.
     pub fn max_undo_bytes(&self) -> usize {
-        self.0.max_undo_bytes()
+        quick(|| self.0.max_undo_bytes())
     }
 
     /// Get the estimated memory used by the undo and redo stacks, in bytes.
     pub fn used_bytes(&self) -> usize {
-        self.0.used_bytes()
+        quick(|| self.0.used_bytes())
     }
 
     /// Set the merge interval in ms. The default value is 0, which means no merge.
-    pub fn set_merge_interval(&mut self, interval: i64) {
-        self.0.set_merge_interval(interval)
+    pub fn set_merge_interval(&self, interval: i64) {
+        core(|| self.0.set_merge_interval(interval))
     }
 
     /// Set the listener for push events.
     /// The listener will be called when a new undo/redo item is pushed into the stack.
-    pub fn set_on_push(&mut self, on_push: Py<PyAny>) {
-        self.0
-            .set_on_push(Some(Box::new(move |undo_or_redo, span, event| {
-                Python::attach(|py| {
-                    let meta = on_push
-                        .call1(
-                            py,
-                            (
-                                UndoOrRedo::from(undo_or_redo),
-                                CounterSpan::from(span),
-                                event.map(DiffEvent::from),
-                            ),
+    pub fn set_on_push(&self, on_push: Py<PyAny>) {
+        let on_push = Callback::new(on_push);
+        core(|| {
+            self.0
+                .set_on_push(Some(Box::new(move |undo_or_redo, span, event| {
+                    let args = || {
+                        (
+                            UndoOrRedo::from(undo_or_redo),
+                            CounterSpan::from(span),
+                            event.map(|e| DiffEvent::from(loro::event::DiffEvent::from(e))),
                         )
-                        .unwrap()
-                        .extract::<UndoItemMeta>(py)
+                    };
+                    let meta = on_push
+                        .call(args, |m| Ok(m.extract::<UndoItemMeta>()?))
                         .unwrap();
                     loro::undo::UndoItemMeta::from(meta)
-                })
-            })));
+                })))
+        });
     }
 
     /// Set the listener for pop events.
     /// The listener will be called when an undo/redo item is popped from the stack.
-    pub fn set_on_pop(&mut self, on_pop: Py<PyAny>) {
-        self.0
-            .set_on_pop(Some(Box::new(move |undo_or_redo, span, meta| {
-                Python::attach(|py| {
-                    on_pop
-                        .call1(
-                            py,
-                            (
-                                UndoOrRedo::from(undo_or_redo),
-                                CounterSpan::from(span),
-                                UndoItemMeta::from(meta),
-                            ),
+    pub fn set_on_pop(&self, on_pop: Py<PyAny>) {
+        let on_pop = Callback::new(on_pop);
+        core(|| {
+            self.0
+                .set_on_pop(Some(Box::new(move |undo_or_redo, span, meta| {
+                    let args = || {
+                        (
+                            UndoOrRedo::from(undo_or_redo),
+                            CounterSpan::from(span),
+                            UndoItemMeta::from(meta),
                         )
-                        .unwrap();
-                })
-            })));
+                    };
+                    on_pop.call(args, |_| Ok(())).unwrap();
+                })))
+        });
     }
 
     /// Clear the undo stack and the redo stack
     pub fn clear(&self) {
-        self.0.clear();
+        core(|| self.0.clear());
     }
 
     /// Ignore local edits and checkouts until `resume` is called.
@@ -144,17 +149,17 @@ impl UndoManager {
     /// Remote changes are still tracked, so earlier steps stay valid. Close any open group
     /// before pausing.
     pub fn pause(&self) {
-        self.0.pause();
+        core(|| self.0.pause());
     }
 
     /// Resume recording after `pause`.
     pub fn resume(&self) {
-        self.0.resume();
+        core(|| self.0.resume());
     }
 
     /// Whether the undo manager is paused.
     pub fn is_paused(&self) -> bool {
-        self.0.is_paused()
+        quick(|| self.0.is_paused())
     }
 
     /// Will start a new group of changes, all subsequent changes will be merged
@@ -162,39 +167,39 @@ impl UndoManager {
     /// whether or not they are conflicting. If the remote changes are conflicting
     /// we split the undo item and close the group. If there are no conflict
     /// in changed container ids we continue the group merge.
-    pub fn group_start(&mut self) -> PyLoroResult<()> {
-        Ok(self.0.group_start()?)
+    pub fn group_start(&self) -> PyLoroResult<()> {
+        Ok(core(|| self.0.group_start())?)
     }
 
     /// Ends the current group, calling UndoManager::undo() after this will
     /// undo all changes that occurred during the group.
-    pub fn group_end(&mut self) {
-        self.0.group_end()
+    pub fn group_end(&self) {
+        core(|| self.0.group_end())
     }
 
     /// Get the peer id of the undo manager
     pub fn peer(&self) -> u64 {
-        self.0.peer()
+        quick(|| self.0.peer())
     }
 
     /// Get the metadata of the top undo stack item, if any.
     pub fn top_undo_meta(&self) -> Option<UndoItemMeta> {
-        self.0.top_undo_meta().map(UndoItemMeta::from)
+        quick(|| self.0.top_undo_meta()).map(UndoItemMeta::from)
     }
 
     /// Get the metadata of the top redo stack item, if any.
     pub fn top_redo_meta(&self) -> Option<UndoItemMeta> {
-        self.0.top_redo_meta().map(UndoItemMeta::from)
+        quick(|| self.0.top_redo_meta()).map(UndoItemMeta::from)
     }
 
     /// Get the value associated with the top undo stack item, if any.
     pub fn top_undo_value(&self) -> Option<LoroValue> {
-        self.0.top_undo_value().map(Into::into)
+        quick(|| self.0.top_undo_value()).map(Into::into)
     }
 
     /// Get the value associated with the top redo stack item, if any.
     pub fn top_redo_value(&self) -> Option<LoroValue> {
-        self.0.top_redo_value().map(Into::into)
+        quick(|| self.0.top_redo_value()).map(Into::into)
     }
 }
 

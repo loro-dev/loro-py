@@ -3,6 +3,7 @@ use std::sync::Arc;
 use loro::{ContainerTrait, LoroTree as LoroTreeInner};
 use pyo3::prelude::*;
 
+use crate::gil::{core, quick, Callback};
 use crate::{
     convert::tree_parent_id_to_option_tree_id,
     doc::LoroDoc,
@@ -40,7 +41,7 @@ impl LoroTree {
     /// To attach the container to the document, please insert it into an attached container.
     #[getter]
     pub fn is_attached(&self) -> bool {
-        self.0.is_attached()
+        quick(|| self.0.is_attached())
     }
 
     pub fn __contains__(&self, target: TreeID) -> bool {
@@ -66,14 +67,17 @@ impl LoroTree {
     /// ```
     #[pyo3(signature = (parent=None))]
     pub fn create(&self, parent: Option<TreeID>) -> PyLoroResult<TreeID> {
-        let ans = self.0.create(parent.map(loro::TreeID::from))?.into();
+        let ans = quick(|| self.0.create(parent.map(loro::TreeID::from)))?.into();
         Ok(ans)
     }
 
     /// Get the root nodes of the forest.
     #[getter]
     pub fn roots(&self) -> Vec<TreeID> {
-        self.0.roots().into_iter().map(|x| x.into()).collect()
+        quick(|| self.0.roots())
+            .into_iter()
+            .map(|x| x.into())
+            .collect()
     }
 
     /// Create a new tree node at the given index and return the [`TreeID`].
@@ -122,7 +126,7 @@ impl LoroTree {
     /// ```
     #[pyo3(signature = (target,parent=None))]
     pub fn mov(&self, target: TreeID, parent: Option<TreeID>) -> PyLoroResult<()> {
-        self.0.mov(target.into(), parent.map(loro::TreeID::from))?;
+        quick(|| self.0.mov(target.into(), parent.map(loro::TreeID::from)))?;
         Ok(())
     }
 
@@ -145,8 +149,10 @@ impl LoroTree {
     /// ```
     #[pyo3(signature = (target, to, parent=None))]
     pub fn mov_to(&self, target: TreeID, to: usize, parent: Option<TreeID>) -> PyLoroResult<()> {
-        self.0
-            .mov_to(target.into(), parent.map(loro::TreeID::from), to)?;
+        quick(|| {
+            self.0
+                .mov_to(target.into(), parent.map(loro::TreeID::from), to)
+        })?;
         Ok(())
     }
 
@@ -167,7 +173,7 @@ impl LoroTree {
     /// tree.mov_after(root, root2).unwrap();
     /// ```
     pub fn mov_after(&self, target: TreeID, after: TreeID) -> PyLoroResult<()> {
-        self.0.mov_after(target.into(), after.into())?;
+        quick(|| self.0.mov_after(target.into(), after.into()))?;
         Ok(())
     }
 
@@ -188,7 +194,7 @@ impl LoroTree {
     /// tree.mov_before(root, root2).unwrap();
     /// ```
     pub fn mov_before(&self, target: TreeID, before: TreeID) -> PyLoroResult<()> {
-        self.0.mov_before(target.into(), before.into())?;
+        quick(|| self.0.mov_before(target.into(), before.into()))?;
         Ok(())
     }
 
@@ -208,7 +214,7 @@ impl LoroTree {
     /// tree.delete(root).unwrap();
     /// ```
     pub fn delete(&self, target: TreeID) -> PyLoroResult<()> {
-        self.0.delete(target.into())?;
+        quick(|| self.0.delete(target.into()))?;
         Ok(())
     }
 
@@ -225,7 +231,7 @@ impl LoroTree {
     /// root_meta.insert("color", "red");
     /// ```
     pub fn get_meta(&self, target: TreeID) -> PyLoroResult<LoroMap> {
-        let ans = self.0.get_meta(target.into()).map(LoroMap)?;
+        let ans = quick(|| self.0.get_meta(target.into())).map(LoroMap)?;
         Ok(ans)
     }
 
@@ -234,14 +240,12 @@ impl LoroTree {
     /// - If the target node does not exist, return `None`.
     /// - If the target node is a root node, return `Some(None)`.
     pub fn parent(&self, target: TreeID) -> Option<Option<TreeID>> {
-        self.0
-            .parent(target.into())
-            .map(tree_parent_id_to_option_tree_id)
+        quick(|| self.0.parent(target.into())).map(tree_parent_id_to_option_tree_id)
     }
 
     /// Return whether target node exists. including deleted node.
     pub fn contains(&self, target: TreeID) -> bool {
-        self.0.contains(target.into())
+        quick(|| self.0.contains(target.into()))
     }
 
     /// Return whether target node is deleted.
@@ -250,19 +254,21 @@ impl LoroTree {
     ///
     /// - If the target node does not exist, return `LoroTreeError::TreeNodeNotExist`.
     pub fn is_node_deleted(&self, target: &TreeID) -> PyLoroResult<bool> {
-        let ans = self.0.is_node_deleted(&(*target).into())?;
+        let ans = quick(|| self.0.is_node_deleted(&(*target).into()))?;
         Ok(ans)
     }
 
     /// Return all node ids, including deleted nodes
     pub fn nodes(&self) -> Vec<TreeID> {
-        self.0.nodes().into_iter().map(|x| x.into()).collect()
+        quick(|| self.0.nodes())
+            .into_iter()
+            .map(|x| x.into())
+            .collect()
     }
 
     /// Return all nodes, if `with_deleted` is true, the deleted nodes will be included.
     pub fn get_nodes(&self, with_deleted: bool) -> Vec<TreeNode> {
-        self.0
-            .get_nodes(with_deleted)
+        quick(|| self.0.get_nodes(with_deleted))
             .into_iter()
             .map(|x| x.into())
             .collect()
@@ -273,26 +279,25 @@ impl LoroTree {
     /// If the parent node does not exist, return `None`.
     #[pyo3(signature = (parent=None))]
     pub fn children(&self, parent: Option<TreeID>) -> Option<Vec<TreeID>> {
-        self.0
-            .children(parent.map(loro::TreeID::from))
+        quick(|| self.0.children(parent.map(loro::TreeID::from)))
             .map(|x| x.into_iter().map(|x| x.into()).collect())
     }
 
     /// Return the number of children of the target node.
     #[pyo3(signature = (parent=None))]
     pub fn children_num(&self, parent: Option<TreeID>) -> Option<usize> {
-        self.0.children_num(parent.map(loro::TreeID::from))
+        quick(|| self.0.children_num(parent.map(loro::TreeID::from)))
     }
 
     /// Return container id of the tree.
     #[getter]
     pub fn id(&self) -> ContainerID {
-        self.0.id().into()
+        quick(|| self.0.id()).into()
     }
 
     /// Return the fractional index of the target node with hex format.
     pub fn fractional_index(&self, target: TreeID) -> Option<String> {
-        self.0.fractional_index(target.into())
+        quick(|| self.0.fractional_index(target.into()))
     }
 
     /// Return the hierarchy array of the forest.
@@ -300,17 +305,17 @@ impl LoroTree {
     /// Note: the metadata will be not resolved. So if you don't only care about hierarchy
     /// but also the metadata, you should use [TreeHandler::get_value_with_meta()].
     pub fn get_value(&self) -> LoroValue {
-        self.0.get_value().into()
+        quick(|| self.0.get_value()).into()
     }
 
     /// Return the hierarchy array of the forest, each node is with metadata.
     pub fn get_value_with_meta(&self) -> LoroValue {
-        self.0.get_value_with_meta().into()
+        quick(|| self.0.get_value_with_meta()).into()
     }
 
     /// Whether the fractional index is enabled.
     pub fn is_fractional_index_enabled(&self) -> bool {
-        self.0.is_fractional_index_enabled()
+        quick(|| self.0.is_fractional_index_enabled())
     }
 
     /// Enable fractional index for Tree Position.
@@ -322,7 +327,7 @@ impl LoroTree {
     /// [Read more about it](https://www.loro.dev/blog/movable-tree#implementation-and-encoding-size)
     #[inline]
     pub fn enable_fractional_index(&self, jitter: u8) {
-        self.0.enable_fractional_index(jitter);
+        quick(|| self.0.enable_fractional_index(jitter));
     }
 
     /// Disable the fractional index generation when you don't need the Tree's siblings to be sorted.
@@ -332,23 +337,23 @@ impl LoroTree {
     /// and `tree.createAt()`.
     #[inline]
     pub fn disable_fractional_index(&self) {
-        self.0.disable_fractional_index();
+        quick(|| self.0.disable_fractional_index());
     }
 
     /// Whether the tree is empty.
     ///
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        quick(|| self.0.is_empty())
     }
 
     /// Get the last move id of the target node.
     pub fn get_last_move_id(&self, target: &TreeID) -> Option<ID> {
-        self.0.get_last_move_id(&(*target).into()).map(|x| x.into())
+        quick(|| self.0.get_last_move_id(&(*target).into())).map(|x| x.into())
     }
 
     pub fn doc(&self) -> Option<LoroDoc> {
-        self.0.doc().map(|doc| doc.into())
+        core(|| self.0.doc()).map(|doc| doc.into())
     }
 
     /// Subscribe the events of a container.
@@ -363,11 +368,12 @@ impl LoroTree {
     /// - `doc.import(data)` is called.
     /// - `doc.checkout(version)` is called.
     pub fn subscribe(&self, callback: Py<PyAny>) -> Option<Subscription> {
-        let subscription = self.0.subscribe(Arc::new(move |e| {
-            Python::attach(|py| {
-                callback.call1(py, (DiffEvent::from(e),)).unwrap();
-            });
-        }));
+        let callback = Callback::new(callback);
+        let subscription = core(|| {
+            self.0.subscribe(Arc::new(move |e| {
+                callback.call(|| (DiffEvent::from(e),), |_| Ok(())).unwrap();
+            }))
+        });
         subscription.map(|s| s.into())
     }
 }

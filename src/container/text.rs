@@ -7,6 +7,7 @@ use pyo3::{
 };
 use std::{borrow::Cow, fmt::Display, sync::Arc};
 
+use crate::gil::{core, quick, Callback};
 use crate::{
     doc::LoroDoc,
     err::{PyLoroError, PyLoroResult},
@@ -43,21 +44,21 @@ impl LoroText {
     /// To attach the container to the document, please insert it into an attached container.
     #[getter]
     pub fn is_attached(&self) -> bool {
-        self.0.is_attached()
+        quick(|| self.0.is_attached())
     }
 
     pub fn __str__(&self) -> String {
-        self.0.to_string()
+        quick(|| self.0.to_string())
     }
 
     pub fn __repr__(&self) -> String {
-        format!("LoroText({:?})", self.0.to_string())
+        format!("LoroText({:?})", quick(|| self.0.to_string()))
     }
 
     /// Get the [ContainerID]  of the text container.
     #[getter]
     pub fn id(&self) -> ContainerID {
-        self.0.id().into()
+        quick(|| self.0.id()).into()
     }
 
     // /// Iterate each span(internal storage unit) of the text.
@@ -73,49 +74,49 @@ impl LoroText {
 
     /// Insert a string at the given unicode position.
     pub fn insert(&self, pos: usize, s: &str) -> PyLoroResult<()> {
-        self.0.insert(pos, s)?;
+        quick(|| self.0.insert(pos, s))?;
         Ok(())
     }
 
     /// Insert a string at the given utf-8 position.
     pub fn insert_utf8(&self, pos: usize, s: &str) -> PyLoroResult<()> {
-        self.0.insert_utf8(pos, s)?;
+        quick(|| self.0.insert_utf8(pos, s))?;
         Ok(())
     }
 
     /// Insert a string at the given utf-16 position.
     pub fn insert_utf16(&self, pos: usize, s: &str) -> PyLoroResult<()> {
-        self.0.insert_utf16(pos, s)?;
+        quick(|| self.0.insert_utf16(pos, s))?;
         Ok(())
     }
 
     /// Delete a range of text at the given unicode position with unicode length.
     pub fn delete(&self, pos: usize, len: usize) -> PyLoroResult<()> {
-        self.0.delete(pos, len)?;
+        quick(|| self.0.delete(pos, len))?;
         Ok(())
     }
 
     /// Delete a range of text at the given utf-8 position with utf-8 length.
     pub fn delete_utf8(&self, pos: usize, len: usize) -> PyLoroResult<()> {
-        self.0.delete_utf8(pos, len)?;
+        quick(|| self.0.delete_utf8(pos, len))?;
         Ok(())
     }
 
     /// Delete a range of text at the given utf-16 position with utf-16 length.
     pub fn delete_utf16(&self, pos: usize, len: usize) -> PyLoroResult<()> {
-        self.0.delete_utf16(pos, len)?;
+        quick(|| self.0.delete_utf16(pos, len))?;
         Ok(())
     }
 
     /// Get a string slice at the given Unicode range
     pub fn slice(&self, start_index: usize, end_index: usize) -> PyLoroResult<String> {
-        let s = self.0.slice(start_index, end_index)?;
+        let s = quick(|| self.0.slice(start_index, end_index))?;
         Ok(s)
     }
 
     /// Get a string slice at the given UTF-16 range
     pub fn slice_utf16(&self, start_index: usize, end_index: usize) -> PyLoroResult<String> {
-        let s = self.0.slice_utf16(start_index, end_index)?;
+        let s = quick(|| self.0.slice_utf16(start_index, end_index))?;
         Ok(s)
     }
 
@@ -126,33 +127,32 @@ impl LoroText {
         end_index: usize,
         pos_type: PositionType,
     ) -> PyLoroResult<Vec<TextDelta>> {
-        self.0
-            .slice_delta(start_index, end_index, pos_type.into())
+        quick(|| self.0.slice_delta(start_index, end_index, pos_type.into()))
             .map(|d| d.iter().map(TextDelta::from).collect())
             .map_err(PyLoroError::from)
     }
 
     /// Get the characters at given unicode position.
     pub fn char_at(&self, pos: usize) -> PyLoroResult<char> {
-        let c = self.0.char_at(pos)?;
+        let c = quick(|| self.0.char_at(pos))?;
         Ok(c)
     }
 
     /// Delete specified character and insert string at the same position at given unicode position.
     pub fn splice(&self, pos: usize, len: usize, s: &str) -> PyLoroResult<String> {
-        let s = self.0.splice(pos, len, s)?;
+        let s = quick(|| self.0.splice(pos, len, s))?;
         Ok(s)
     }
 
     /// Delete specified range and insert a string at the same UTF-16 position.
     pub fn splice_utf16(&self, pos: usize, len: usize, s: &str) -> PyLoroResult<()> {
-        self.0.splice_utf16(pos, len, s)?;
+        quick(|| self.0.splice_utf16(pos, len, s))?;
         Ok(())
     }
 
     /// Whether the text container is empty.
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        quick(|| self.0.is_empty())
     }
 
     pub fn __len__(&self) -> usize {
@@ -178,7 +178,7 @@ impl LoroText {
             let as_str = ch.encode_utf8(&mut buf);
             Ok(PyString::new(py, as_str).into_any())
         } else if let Ok(slice) = key.cast::<PySlice>() {
-            let text = self.0.to_string();
+            let text = quick(|| self.0.to_string());
             let py_str = PyString::new(py, &text);
             py_str.get_item(slice)
         } else {
@@ -189,23 +189,23 @@ impl LoroText {
     }
 
     pub fn __contains__(&self, item: Bound<'_, PyAny>) -> PyResult<bool> {
-        let text = self.0.to_string();
+        let text = quick(|| self.0.to_string());
         if let Ok(substr) = item.extract::<Cow<'_, str>>() {
             Ok(text.contains(substr.as_ref()))
         } else if let Ok(other) = item.extract::<PyRef<LoroText>>() {
-            Ok(text.contains(&other.0.to_string()))
+            Ok(text.contains(&other.to_string()))
         } else {
             Ok(false)
         }
     }
 
     pub fn __add__(&self, other: Bound<'_, PyAny>) -> PyResult<String> {
-        let mut result = self.0.to_string();
+        let mut result = quick(|| self.0.to_string());
         if let Ok(substr) = other.extract::<Cow<'_, str>>() {
             result.push_str(&substr);
             Ok(result)
         } else if let Ok(other_text) = other.extract::<PyRef<LoroText>>() {
-            result.push_str(&other_text.0.to_string());
+            result.push_str(&other_text.to_string());
             Ok(result)
         } else {
             Err(PyTypeError::new_err("can only concatenate str or LoroText"))
@@ -214,12 +214,12 @@ impl LoroText {
 
     pub fn __radd__(&self, other: Bound<'_, PyAny>) -> PyResult<String> {
         if let Ok(prefix) = other.extract::<Cow<'_, str>>() {
-            Ok(format!("{}{}", prefix, self.0.to_string()))
+            Ok(format!("{}{}", prefix, quick(|| self.0.to_string())))
         } else if let Ok(other_text) = other.extract::<PyRef<LoroText>>() {
             Ok(format!(
                 "{}{}",
-                other_text.0.to_string(),
-                self.0.to_string()
+                other_text.to_string(),
+                quick(|| self.0.to_string())
             ))
         } else {
             Err(PyTypeError::new_err("can only concatenate str or LoroText"))
@@ -229,19 +229,19 @@ impl LoroText {
     /// Get the length of the text container in UTF-8.
     #[getter]
     pub fn len_utf8(&self) -> usize {
-        self.0.len_utf8()
+        quick(|| self.0.len_utf8())
     }
 
     /// Get the length of the text container in Unicode.
     #[getter]
     pub fn len_unicode(&self) -> usize {
-        self.0.len_unicode()
+        quick(|| self.0.len_unicode())
     }
 
     /// Get the length of the text container in UTF-16.
     #[getter]
     pub fn len_utf16(&self) -> usize {
-        self.0.len_utf16()
+        quick(|| self.0.len_utf16())
     }
 
     /// Update the current text based on the provided text.
@@ -269,15 +269,16 @@ impl LoroText {
         use_refined_diff: bool,
         timeout_ms: Option<f64>,
     ) -> PyResult<()> {
-        self.0
-            .update(
+        quick(|| {
+            self.0.update(
                 text,
                 loro::UpdateOptions {
                     timeout_ms,
                     use_refined_diff,
                 },
             )
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        })
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(())
     }
 
@@ -291,22 +292,25 @@ impl LoroText {
         use_refined_diff: bool,
         timeout_ms: Option<f64>,
     ) -> PyResult<()> {
-        self.0
-            .update_by_line(
+        quick(|| {
+            self.0.update_by_line(
                 text,
                 loro::UpdateOptions {
                     timeout_ms,
                     use_refined_diff,
                 },
             )
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        })
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(())
     }
 
     /// Apply a [delta](https://quilljs.com/docs/delta/) to the text container.
     pub fn apply_delta(&self, delta: Vec<TextDelta>) -> PyLoroResult<()> {
-        self.0
-            .apply_delta(&delta.iter().map(|x| x.into()).collect::<Vec<_>>())?;
+        quick(|| {
+            self.0
+                .apply_delta(&delta.iter().map(|x| x.into()).collect::<Vec<_>>())
+        })?;
         Ok(())
     }
 
@@ -325,7 +329,7 @@ impl LoroText {
     ///
     /// Note: this is not suitable for unmergeable annotations like comments.
     pub fn mark(&self, start: usize, end: usize, key: &str, value: LoroValue) -> PyLoroResult<()> {
-        self.0.mark(start..end, key, value)?;
+        quick(|| self.0.mark(start..end, key, value))?;
         Ok(())
     }
 
@@ -336,7 +340,7 @@ impl LoroText {
         key: &str,
         value: LoroValue,
     ) -> PyLoroResult<()> {
-        self.0.mark_utf8(start..end, key, value)?;
+        quick(|| self.0.mark_utf8(start..end, key, value))?;
         Ok(())
     }
 
@@ -347,7 +351,7 @@ impl LoroText {
         key: &str,
         value: LoroValue,
     ) -> PyLoroResult<()> {
-        self.0.mark_utf16(start..end, key, value)?;
+        quick(|| self.0.mark_utf16(start..end, key, value))?;
         Ok(())
     }
 
@@ -368,12 +372,12 @@ impl LoroText {
     ///
     /// Note: you cannot delete unmergeable annotations like comments by this method.
     pub fn unmark(&self, start: usize, end: usize, key: &str) -> PyLoroResult<()> {
-        self.0.unmark(start..end, key)?;
+        quick(|| self.0.unmark(start..end, key))?;
         Ok(())
     }
 
     pub fn unmark_utf16(&self, start: usize, end: usize, key: &str) -> PyLoroResult<()> {
-        self.0.unmark_utf16(start..end, key)?;
+        quick(|| self.0.unmark_utf16(start..end, key))?;
         Ok(())
     }
 
@@ -405,18 +409,21 @@ impl LoroText {
     /// );
     /// ```
     pub fn get_richtext_value(&self) -> LoroValue {
-        self.0.get_richtext_value().into()
+        quick(|| self.0.get_richtext_value()).into()
     }
 
     /// Get the text in [Delta](https://quilljs.com/docs/delta/) format.
     pub fn to_delta(&self) -> Vec<TextDelta> {
-        self.0.to_delta().iter().map(|x| x.into()).collect()
+        quick(|| self.0.to_delta())
+            .iter()
+            .map(|x| x.into())
+            .collect()
     }
 
     /// Get the text content of the text container.
     #[allow(clippy::inherent_to_string)]
     pub fn to_string(&self) -> String {
-        self.0.to_string()
+        quick(|| self.0.to_string())
     }
 
     /// Get the cursor at the given position in the given Unicode position.
@@ -450,27 +457,27 @@ impl LoroText {
     /// assert_eq!(doc.get_cursor_pos(&pos).unwrap().current.pos, 5);
     /// ```
     pub fn get_cursor(&self, pos: usize, side: Side) -> Option<Cursor> {
-        self.0.get_cursor(pos, side.into()).map(|x| x.into())
+        quick(|| self.0.get_cursor(pos, side.into())).map(|x| x.into())
     }
 
     /// Whether the text container is deleted.
     pub fn is_deleted(&self) -> bool {
-        self.0.is_deleted()
+        quick(|| self.0.is_deleted())
     }
 
     /// Push a string to the end of the text container.
     pub fn push_str(&self, s: &str) -> PyLoroResult<()> {
-        self.0.push_str(s)?;
+        quick(|| self.0.push_str(s))?;
         Ok(())
     }
 
     /// Get the editor of the text at the given position.
     pub fn get_editor_at_unicode_pos(&self, pos: usize) -> Option<PeerID> {
-        self.0.get_editor_at_unicode_pos(pos)
+        quick(|| self.0.get_editor_at_unicode_pos(pos))
     }
 
     pub fn doc(&self) -> Option<LoroDoc> {
-        self.0.doc().map(|doc| doc.into())
+        core(|| self.0.doc()).map(|doc| doc.into())
     }
 
     /// Subscribe the events of a container.
@@ -485,11 +492,12 @@ impl LoroText {
     /// - `doc.import(data)` is called.
     /// - `doc.checkout(version)` is called.
     pub fn subscribe(&self, callback: Py<PyAny>) -> Option<Subscription> {
-        let subscription = self.0.subscribe(Arc::new(move |e| {
-            Python::attach(|py| {
-                callback.call1(py, (DiffEvent::from(e),)).unwrap();
-            });
-        }));
+        let callback = Callback::new(callback);
+        let subscription = core(|| {
+            self.0.subscribe(Arc::new(move |e| {
+                callback.call(|| (DiffEvent::from(e),), |_| Ok(())).unwrap();
+            }))
+        });
         subscription.map(|s| s.into())
     }
 
@@ -500,7 +508,7 @@ impl LoroText {
         from_: PositionType,
         to: PositionType,
     ) -> Option<usize> {
-        self.0.convert_pos(index, from_.into(), to.into())
+        quick(|| self.0.convert_pos(index, from_.into(), to.into()))
     }
 }
 
@@ -569,7 +577,7 @@ impl Cursor {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        self.0.encode()
+        quick(|| self.0.encode())
     }
 
     #[staticmethod]

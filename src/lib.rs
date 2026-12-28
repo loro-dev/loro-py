@@ -8,6 +8,7 @@ mod convert;
 mod doc;
 mod err;
 mod event;
+mod gil;
 mod undo;
 mod value;
 mod version;

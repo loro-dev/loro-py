@@ -1,3 +1,4 @@
+use crate::gil::core;
 use crate::value::{ContainerID, LoroValue, TreeID, TreeParentId, ValueOrContainer};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
@@ -417,19 +418,25 @@ impl fmt::Display for TreeExternalDiff {
 #[pyclass(frozen)]
 pub struct Subscription(pub(crate) Mutex<Option<loro::Subscription>>);
 
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.unsubscribe();
+    }
+}
+
 #[pymethods]
 impl Subscription {
     pub fn detach(&self) {
         let s = self.0.lock().unwrap().take();
         if let Some(s) = s {
-            s.detach();
+            core(|| s.detach());
         }
     }
 
     pub fn unsubscribe(&self) {
         let s = self.0.lock().unwrap().take();
         if let Some(s) = s {
-            s.unsubscribe();
+            core(|| s.unsubscribe());
         }
     }
 
@@ -440,11 +447,7 @@ impl Subscription {
         _args: &Bound<'_, PyTuple>,
         _kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
-        if let Ok(mut subscription) = self.0.lock() {
-            if let Some(subscription) = std::mem::take(&mut *subscription) {
-                subscription.unsubscribe();
-            }
-        }
+        self.unsubscribe();
         Ok(())
     }
 }

@@ -159,7 +159,7 @@ pub fn loro_value_to_pyobject(py: Python<'_>, value: LoroValue) -> PyResult<Boun
 
 impl From<loro::LoroDoc> for LoroDoc {
     fn from(value: loro::LoroDoc) -> Self {
-        Self { doc: value }
+        Self { doc: value.into() }
     }
 }
 
