@@ -69,6 +69,16 @@ pip install maturin
 maturin develop
 ```
 
+## Unreleased
+
+- Fix more deadlocks between threads and callbacks: `export_json_updates`, `create_at`,
+  `get_or_create_container`, `cmp_frontiers`, `find_id_spans_between` and indexing a list kept
+  the GIL while they waited for the document.
+- A process forked with `os.fork()` while another thread uses Loro can use its documents. The
+  fork waits up to one second for the calls of other threads, including their callbacks, and
+  holds new calls back for up to two seconds. If a call or another fork hook takes longer, a
+  document that is in use may still hang in the child.
+
 ## 1.21.3
 
 Uses Loro core 1.21.3, up from 1.19.0 in the previous complete release on PyPI.

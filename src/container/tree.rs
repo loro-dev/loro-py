@@ -101,10 +101,7 @@ impl LoroTree {
     /// ```
     #[pyo3(signature = (index, parent=None))]
     pub fn create_at(&self, index: usize, parent: Option<TreeID>) -> PyLoroResult<TreeID> {
-        let ans = self
-            .0
-            .create_at(parent.map(loro::TreeID::from), index)?
-            .into();
+        let ans = quick(|| self.0.create_at(parent.map(loro::TreeID::from), index))?.into();
         Ok(ans)
     }
 
