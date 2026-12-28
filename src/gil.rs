@@ -21,6 +21,7 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use pyo3::{call::PyCallArgs, marker::Ungil, prelude::*};
@@ -29,6 +30,9 @@ use pyo3::{call::PyCallArgs, marker::Ungil, prelude::*};
 static IN_CORE: AtomicUsize = AtomicUsize::new(0);
 /// Calls of [`before_fork`] whose fork is not over.
 static FORKING: AtomicUsize = AtomicUsize::new(0);
+/// Until when calls wait for the forks. Locked only while the GIL is held, so never during
+/// the fork of another thread.
+static FORKS_END: Mutex<Option<Instant>> = Mutex::new(None);
 thread_local! {
     /// The part of [`IN_CORE`] that is this thread's. More than one if a callback calls Loro.
     static OWN_IN_CORE: Cell<usize> = const { Cell::new(0) };
@@ -55,10 +59,12 @@ impl Drop for Entered {
     }
 }
 
-/// How long a fork waits for the calls of other threads, and they for a fork. After that both
-/// go on: a call can take long, and a callback or another fork hook may wait for a thread
-/// that is held up here.
+/// How long a fork waits for the calls of other threads. After that it goes on: a call can
+/// take long, and a callback may wait for the forking thread.
 const MAX_FORK_WAIT: Duration = Duration::from_secs(1);
+/// How long new calls are held back, from the start of the fork. Then they go on: another
+/// fork hook may wait for their thread. It is longer, for the hooks that run after ours.
+const MAX_HOLD: Duration = Duration::from_secs(2);
 
 /// `os.fork()` copies only the calling thread, so a core lock that another thread holds
 /// would stay locked in the child forever. `multiprocessing` forks by default on Linux
@@ -68,7 +74,11 @@ const MAX_FORK_WAIT: Duration = Duration::from_secs(1);
 fn before_fork(py: Python<'_>) {
     FORKING.fetch_add(1, SeqCst);
     OWN_FORKING.set(OWN_FORKING.get() + 1);
-    wait_while(py, || IN_CORE.load(SeqCst) > OWN_IN_CORE.get());
+    let now = Instant::now();
+    *forks_end() = Some(now + MAX_HOLD);
+    wait_while(py, || {
+        IN_CORE.load(SeqCst) > OWN_IN_CORE.get() && now.elapsed() < MAX_FORK_WAIT
+    });
 }
 
 #[pyfunction]
@@ -88,10 +98,13 @@ fn after_fork_in_child() {
     IN_CORE.store(OWN_IN_CORE.get(), SeqCst);
 }
 
-/// Let other threads take the GIL while `condition` holds, for [`MAX_FORK_WAIT`] at most.
+fn forks_end() -> std::sync::MutexGuard<'static, Option<Instant>> {
+    FORKS_END.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Let other threads take the GIL while `condition` holds.
 fn wait_while(py: Python<'_>, condition: impl Fn() -> bool) {
-    let start = Instant::now();
-    while condition() && start.elapsed() < MAX_FORK_WAIT {
+    while condition() {
         py.detach(|| std::thread::sleep(Duration::from_micros(100)));
     }
 }
@@ -100,7 +113,9 @@ fn wait_while(py: Python<'_>, condition: impl Fn() -> bool) {
 /// around it.
 fn wait_for_forks(py: Python<'_>) {
     if OWN_IN_CORE.get() == 0 && OWN_FORKING.get() == 0 {
-        wait_while(py, || FORKING.load(SeqCst) > 0);
+        wait_while(py, || {
+            FORKING.load(SeqCst) > 0 && forks_end().is_some_and(|end| Instant::now() < end)
+        });
     }
 }
 

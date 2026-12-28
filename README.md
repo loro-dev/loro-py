@@ -75,8 +75,9 @@ maturin develop
   `get_or_create_container`, `cmp_frontiers`, `find_id_spans_between` and indexing a list kept
   the GIL while they waited for the document.
 - A process forked with `os.fork()` while another thread uses Loro can use its documents. The
-  fork waits up to a second for the calls of other threads, including their callbacks. If one
-  takes longer, the document it uses may still hang in the child.
+  fork waits up to one second for the calls of other threads, including their callbacks, and
+  holds new calls back for up to two seconds. If a call or another fork hook takes longer, a
+  document that is in use may still hang in the child.
 
 ## 1.21.3
 

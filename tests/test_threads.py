@@ -210,7 +210,21 @@ def fork(child):
             os._exit(1)
         os._exit(0)
     _, status = os.waitpid(pid, 0)
-    assert status == 0, f"exit status {status}"
+    if status:
+        errors.append(f"exit status {status} of the child")
+
+# Python only prints what a thread or a fork hook raises, so it is collected here.
+errors = []
+
+def start(work):
+    def guarded():
+        try:
+            work()
+        except BaseException as error:
+            errors.append(repr(error))
+    thread = threading.Thread(target=guarded)
+    thread.start()
+    return thread
 
 """
 
@@ -243,8 +257,7 @@ def work():
         doc.export(ExportMode.Snapshot())
         text.insert(0, "x")
 
-thread = threading.Thread(target=work)
-thread.start()
+thread = start(work)
 try:
     for _ in range(20):
         time.sleep(0.003)
@@ -262,8 +275,7 @@ def callback(event):
     time.sleep(0.2)
     return True
 sub = doc.{subscribe}(callback)
-thread = threading.Thread(target=edit)
-thread.start()
+thread = start(edit)
 assert entered.wait(10)
 fork(edit)
 thread.join()
@@ -297,12 +309,15 @@ def work():
     forking.wait()
     with lock:
         locked.set()
-        edit()
-thread = threading.Thread(target=work)
-thread.start()
+        # They are held back together, not each on its own.
+        for _ in range(5):
+            edit()
+thread = start(work)
+begin = time.time()
 fork(lambda: None)
+assert time.time() - begin < 4
 thread.join()
-assert len(text) == 1
+assert len(text) == 5
 """,
     "with_a_hook_that_imports_loro": """
 os.register_at_fork(before=lambda: __import__("loro"))
@@ -311,11 +326,11 @@ fork(lambda: None)
     + FORK_DOC
     + """
 sub = doc.subscribe_root(lambda event: None)
-start = time.time()
+begin = time.time()
 for _ in range(10):
     edit()
 fork(edit)
-assert time.time() - start < 5
+assert time.time() - begin < 5
 """,
     "with_a_hook_that_forks": """
 nested = False
@@ -324,16 +339,17 @@ def before():
     if not nested:
         nested = True
         fork(lambda: None)
+# Before loro, so that it runs while loro is in the outer fork.
+os.register_at_fork(before=before)
 """
     + FORK_DOC
     + """
-os.register_at_fork(before=before)
 sub = doc.subscribe_root(lambda event: None)
 fork(edit)
-start = time.time()
+begin = time.time()
 for _ in range(10):
     edit()
-assert time.time() - start < 5
+assert time.time() - begin < 5
 """,
 }
 
@@ -342,7 +358,7 @@ assert time.time() - start < 5
 @pytest.mark.parametrize("name", FORK_CASES)
 def test_fork(name):
     result = subprocess.run(
-        [sys.executable, "-c", FORK + FORK_CASES[name]],
+        [sys.executable, "-c", FORK + FORK_CASES[name] + "\nassert not errors, errors\n"],
         timeout=60,
         capture_output=True,
         text=True,
