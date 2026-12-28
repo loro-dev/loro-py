@@ -135,9 +135,7 @@ impl LoroList {
                 list.into_pyobject(py)
             }
             SliceOrInt::Int(idx) => {
-                let value: ValueOrContainer = self
-                    .0
-                    .get(idx)
+                let value: ValueOrContainer = quick(|| self.0.get(idx))
                     .ok_or(PyIndexError::new_err("index out of range"))?
                     .into();
                 Ok(value.into_pyobject(py)?.into_any().into_bound())

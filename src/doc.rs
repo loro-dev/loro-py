@@ -300,9 +300,7 @@ impl LoroDoc {
     /// If the frontiers are not included in the document, return [`FrontiersNotIncluded`].
     #[inline]
     pub fn cmp_frontiers(&self, a: &Frontiers, b: &Frontiers) -> PyResult<Option<Ordering>> {
-        let ans = self
-            .doc
-            .cmp_frontiers(&a.into(), &b.into())
+        let ans = core(|| self.doc.cmp_frontiers(&a.into(), &b.into()))
             .map_err(|e| PyValueError::new_err(e.to_string()))?
             .map(|o| o.into());
         Ok(ans)
@@ -361,10 +359,7 @@ impl LoroDoc {
         obj: &Bound<'_, PyAny>,
     ) -> PyResult<Option<LoroMovableList>> {
         let container_id = pyobject_to_container_id(obj, ContainerType::MovableList {})?;
-        Ok(self
-            .doc
-            .try_get_movable_list(container_id)
-            .map(LoroMovableList))
+        Ok(quick(|| self.doc.try_get_movable_list(container_id)).map(LoroMovableList))
     }
 
     /// Get a [LoroList] by container id.
@@ -591,9 +586,10 @@ impl LoroDoc {
         start_vv: VersionVector,
         end_vv: VersionVector,
     ) -> PyLoroResult<String> {
-        let json = self
-            .doc
-            .export_json_updates(&start_vv.into(), &end_vv.into())?;
+        let json = core(|| {
+            self.doc
+                .export_json_updates(&start_vv.into(), &end_vv.into())
+        })?;
         serde_json::to_string(&json).map_err(|error| PyLoroError::Error(error.to_string()))
     }
 
@@ -1137,9 +1133,7 @@ impl LoroDoc {
         from: &Frontiers,
         to: &Frontiers,
     ) -> PyLoroResult<VersionVectorDiff> {
-        let diff = self
-            .doc
-            .try_find_id_spans_between(&from.into(), &to.into())?;
+        let diff = core(|| self.doc.try_find_id_spans_between(&from.into(), &to.into()))?;
         Ok(diff.into())
     }
 

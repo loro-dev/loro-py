@@ -4,13 +4,14 @@ Each case runs in its own process: a deadlock holds the GIL, so no timeout insid
 process could report it.
 """
 
+import os
 import subprocess
 import sys
 
 import pytest
 
 RUN = """
-import threading
+import threading, time
 from loro import *
 
 THREADS, ROUNDS = 4, 200
@@ -136,6 +137,44 @@ def work(i):
         doc.commit()
 run(work)
 """,
+    # While one thread is in a callback, another one makes a call that has to wait for it.
+    **{
+        f"{waiter}_waits_for_{holder}": f"""
+undo = UndoManager(doc)
+tree, values = doc.get_tree("tree"), doc.get_map("map")
+text.insert(0, "a")
+doc.commit()
+head = doc.oplog_frontiers
+entered = threading.Event()
+def slow(_):
+    entered.set()
+    time.sleep(0.2)
+    return True
+if {holder!r} == "undo":
+    sub, first = doc.subscribe_root(slow), undo.undo
+else:
+    sub, first = doc.subscribe_pre_commit(slow), {{
+        "commit": lambda: (text.insert(0, "b"), doc.commit()),
+        "export_json": lambda: (text.insert(0, "b"), export()),
+    }}[{holder!r}]
+def export():
+    return doc.export_json_updates(VersionVector(), VersionVector())
+second = {{
+    "export_json": export,
+    "create_at": lambda: tree.create_at(0),
+    "get_or_create": lambda: values.get_or_create_container("k", LoroMap()),
+    "insert": lambda: text.insert(0, "c"),
+    "cmp_frontiers": lambda: doc.cmp_frontiers(head, head),
+}}[{waiter!r}]
+thread = threading.Thread(target=first)
+thread.start()
+entered.wait()
+second()
+thread.join()
+"""
+        for holder in ("commit", "export_json", "undo")
+        for waiter in ("export_json", "create_at", "get_or_create", "insert", "cmp_frontiers")
+    },
 }
 
 @pytest.mark.parametrize("name", CASES)
@@ -146,3 +185,55 @@ def test_threads_sharing_a_document_do_not_deadlock(name):
         [sys.executable, "-c", code], timeout=60, capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+FORK = """
+import os, signal, threading, time, warnings
+from loro import *
+
+warnings.simplefilter("ignore")
+doc = LoroDoc()
+text = doc.get_text("text")
+for i in range(20_000):
+    text.insert(i // 2, "x")
+doc.commit()
+# With any callback, on any document, calls release the GIL.
+other = LoroDoc()
+sub = other.subscribe_root(lambda event: None)
+stop = False
+
+def work():
+    while not stop:
+        # Holds the document lock most of the time.
+        doc.export(ExportMode.Snapshot())
+        text.insert(0, "x")
+
+thread = threading.Thread(target=work)
+thread.start()
+hung = False
+for _ in range(20):
+    time.sleep(0.003)
+    pid = os.fork()
+    if pid == 0:
+        text.insert(0, "x")
+        doc.commit()
+        os._exit(0)
+    deadline = time.time() + 5
+    while not os.waitpid(pid, os.WNOHANG)[0]:
+        if time.time() > deadline:
+            hung = True
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            break
+        time.sleep(0.001)
+    if hung:
+        break
+stop = True
+thread.join()
+assert not hung
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_forked_child_can_use_the_document():
+    subprocess.run([sys.executable, "-c", FORK], timeout=120, check=True)
