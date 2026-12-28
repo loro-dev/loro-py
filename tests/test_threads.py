@@ -166,11 +166,18 @@ second = {{
     "insert": lambda: text.insert(0, "c"),
     "cmp_frontiers": lambda: doc.cmp_frontiers(head, head),
 }}[{waiter!r}]
-thread = threading.Thread(target=first)
+errors = []
+def guarded():
+    try:
+        first()
+    except BaseException as error:
+        errors.append(repr(error))
+thread = threading.Thread(target=guarded)
 thread.start()
-entered.wait()
+assert entered.wait(10), errors
 second()
 thread.join()
+assert not errors, errors
 """
         for holder in ("commit", "export_json", "undo")
         for waiter in ("export_json", "create_at", "get_or_create", "insert", "cmp_frontiers")
@@ -189,11 +196,39 @@ def test_threads_sharing_a_document_do_not_deadlock(name):
 
 FORK = """
 import os, signal, threading, time, warnings
-from loro import *
-
 warnings.simplefilter("ignore")
+
+def fork(child):
+    # Fork, and check that `child` succeeds in the new process.
+    pid = os.fork()
+    if pid == 0:
+        signal.alarm(5)
+        try:
+            child()
+        except BaseException as error:
+            print("child:", repr(error), file=__import__("sys").stderr, flush=True)
+            os._exit(1)
+        os._exit(0)
+    _, status = os.waitpid(pid, 0)
+    assert status == 0, f"exit status {status}"
+
+"""
+
+FORK_DOC = """
+from loro import *
 doc = LoroDoc()
 text = doc.get_text("text")
+
+def edit():
+    length = len(text)
+    text.insert(0, "x")
+    doc.commit()
+    assert len(text) == length + 1
+"""
+
+FORK_CASES = {
+    "during_a_call": FORK_DOC
+    + """
 for i in range(20_000):
     text.insert(i // 2, "x")
 doc.commit()
@@ -210,30 +245,106 @@ def work():
 
 thread = threading.Thread(target=work)
 thread.start()
-hung = False
-for _ in range(20):
-    time.sleep(0.003)
-    pid = os.fork()
-    if pid == 0:
-        text.insert(0, "x")
-        doc.commit()
-        os._exit(0)
-    deadline = time.time() + 5
-    while not os.waitpid(pid, os.WNOHANG)[0]:
-        if time.time() > deadline:
-            hung = True
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-            break
-        time.sleep(0.001)
-    if hung:
-        break
-stop = True
+try:
+    for _ in range(20):
+        time.sleep(0.003)
+        fork(edit)
+finally:
+    stop = True
+    thread.join()
+""",
+    **{
+        f"during_{subscribe}": FORK_DOC
+        + f"""
+entered = threading.Event()
+def callback(event):
+    entered.set()
+    time.sleep(0.2)
+    return True
+sub = doc.{subscribe}(callback)
+thread = threading.Thread(target=edit)
+thread.start()
+assert entered.wait(10)
+fork(edit)
 thread.join()
-assert not hung
 """
+        for subscribe in ("subscribe_pre_commit", "subscribe_root", "subscribe_local_update")
+    },
+    "inside_a_callback": FORK_DOC
+    + """
+def callback(event):
+    if os.getpid() == parent:
+        fork(lambda: LoroDoc().get_text("t").insert(0, "x"))
+parent = os.getpid()
+sub = doc.subscribe_root(callback)
+edit()
+fork(edit)
+""",
+    # Hooks run in reverse order, so this one runs while loro already waits for the fork.
+    "with_a_hook_that_waits_for_a_thread": """
+lock = threading.Lock()
+forking, locked = threading.Event(), threading.Event()
+def before():
+    forking.set()
+    assert locked.wait(10)
+    lock.acquire()
+os.register_at_fork(before=before, after_in_parent=lock.release, after_in_child=lock.release)
+"""
+    + FORK_DOC
+    + """
+sub = doc.subscribe_root(lambda event: None)
+def work():
+    forking.wait()
+    with lock:
+        locked.set()
+        edit()
+thread = threading.Thread(target=work)
+thread.start()
+fork(lambda: None)
+thread.join()
+assert len(text) == 1
+""",
+    "with_a_hook_that_imports_loro": """
+os.register_at_fork(before=lambda: __import__("loro"))
+fork(lambda: None)
+"""
+    + FORK_DOC
+    + """
+sub = doc.subscribe_root(lambda event: None)
+start = time.time()
+for _ in range(10):
+    edit()
+fork(edit)
+assert time.time() - start < 5
+""",
+    "with_a_hook_that_forks": """
+nested = False
+def before():
+    global nested
+    if not nested:
+        nested = True
+        fork(lambda: None)
+"""
+    + FORK_DOC
+    + """
+os.register_at_fork(before=before)
+sub = doc.subscribe_root(lambda event: None)
+fork(edit)
+start = time.time()
+for _ in range(10):
+    edit()
+assert time.time() - start < 5
+""",
+}
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
-def test_a_forked_child_can_use_the_document():
-    subprocess.run([sys.executable, "-c", FORK], timeout=120, check=True)
+@pytest.mark.parametrize("name", FORK_CASES)
+def test_fork(name):
+    result = subprocess.run(
+        [sys.executable, "-c", FORK + FORK_CASES[name]],
+        timeout=60,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]

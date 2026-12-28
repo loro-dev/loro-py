@@ -10,7 +10,7 @@
 //! another busy Python thread, getting it back can take a whole switch interval. So the GIL
 //! is kept when the call cannot block:
 //!
-//! - no other thread is inside the core ([`IN_CORE`] is 0), and
+//! - no other call is inside the core ([`IN_CORE`] is 0), and
 //! - the call cannot hand the GIL to another thread halfway: it is [`quick`], or no Python
 //!   callback is registered ([`CALLBACKS`] is 0).
 //!
@@ -25,17 +25,15 @@ use std::time::{Duration, Instant};
 
 use pyo3::{call::PyCallArgs, marker::Ungil, prelude::*};
 
-/// Threads inside the core that do not hold the GIL for the whole call.
+/// Calls into the core that do not hold the GIL all the time.
 static IN_CORE: AtomicUsize = AtomicUsize::new(0);
-/// The threads of [`IN_CORE`] that are not in a Python callback right now, so they may hold
-/// a core lock. It changes only while the GIL is held.
-static RUNNING: AtomicUsize = AtomicUsize::new(0);
-/// Threads in `os.fork()`, see [`before_fork`].
+/// Calls of [`before_fork`] whose fork is not over.
 static FORKING: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
-    /// The calls of this thread that [`IN_CORE`] counts.
-    static ENTERED: Cell<usize> = const { Cell::new(0) };
-    static IS_FORKING: Cell<bool> = const { Cell::new(false) };
+    /// The part of [`IN_CORE`] that is this thread's. More than one if a callback calls Loro.
+    static OWN_IN_CORE: Cell<usize> = const { Cell::new(0) };
+    /// The part of [`FORKING`] that is this thread's.
+    static OWN_FORKING: Cell<usize> = const { Cell::new(0) };
 }
 /// Python callbacks the core can call.
 static CALLBACKS: AtomicUsize = AtomicUsize::new(0);
@@ -45,82 +43,64 @@ struct Entered;
 impl Entered {
     fn new() -> Self {
         IN_CORE.fetch_add(1, SeqCst);
-        RUNNING.fetch_add(1, SeqCst);
-        ENTERED.set(ENTERED.get() + 1);
+        OWN_IN_CORE.set(OWN_IN_CORE.get() + 1);
         Self
     }
 }
 
 impl Drop for Entered {
     fn drop(&mut self) {
-        ENTERED.set(ENTERED.get() - 1);
-        RUNNING.fetch_sub(1, SeqCst);
+        OWN_IN_CORE.set(OWN_IN_CORE.get() - 1);
         IN_CORE.fetch_sub(1, SeqCst);
     }
 }
 
-/// The time a thread of the core spends in a Python callback.
-struct InPython(bool);
-
-impl InPython {
-    fn new() -> Self {
-        // Not entered: a call that kept the GIL, such as the drop of a document.
-        let entered = ENTERED.get() > 0;
-        if entered {
-            RUNNING.fetch_sub(1, SeqCst);
-        }
-        Self(entered)
-    }
-}
-
-impl Drop for InPython {
-    fn drop(&mut self) {
-        if self.0 {
-            RUNNING.fetch_add(1, SeqCst);
-        }
-    }
-}
+/// How long a fork waits for the calls of other threads, and they for a fork. After that both
+/// go on: a call can take long, and a callback or another fork hook may wait for a thread
+/// that is held up here.
+const MAX_FORK_WAIT: Duration = Duration::from_secs(1);
 
 /// `os.fork()` copies only the calling thread, so a core lock that another thread holds
 /// would stay locked in the child forever. `multiprocessing` forks by default on Linux
 /// before Python 3.14. So keep other threads from entering the core and wait until those
-/// inside are done. A long import should not block the fork: give up after a second.
+/// inside are done. That includes their callbacks, which can run while the core has a lock.
 #[pyfunction]
 fn before_fork(py: Python<'_>) {
-    IS_FORKING.set(true);
     FORKING.fetch_add(1, SeqCst);
-    let start = Instant::now();
-    while RUNNING.load(SeqCst) > 0 && start.elapsed() < Duration::from_secs(1) {
-        nap(py);
-    }
+    OWN_FORKING.set(OWN_FORKING.get() + 1);
+    wait_while(py, || IN_CORE.load(SeqCst) > OWN_IN_CORE.get());
 }
 
 #[pyfunction]
 fn after_fork_in_parent() {
-    IS_FORKING.set(false);
-    FORKING.fetch_sub(1, SeqCst);
+    // 0 if another fork hook imported loro: then this fork did not call `before_fork`.
+    if let Some(rest) = OWN_FORKING.get().checked_sub(1) {
+        OWN_FORKING.set(rest);
+        FORKING.fetch_sub(1, SeqCst);
+    }
 }
 
 /// The other threads are gone.
 #[pyfunction]
 fn after_fork_in_child() {
-    IS_FORKING.set(false);
+    OWN_FORKING.set(0);
     FORKING.store(0, SeqCst);
-    IN_CORE.store(ENTERED.get(), SeqCst);
-    // This thread called `fork`, so it is in Python.
-    RUNNING.store(0, SeqCst);
+    IN_CORE.store(OWN_IN_CORE.get(), SeqCst);
 }
 
-/// Let other threads take the GIL.
-fn nap(py: Python<'_>) {
-    py.detach(|| std::thread::sleep(Duration::from_micros(100)));
+/// Let other threads take the GIL while `condition` holds, for [`MAX_FORK_WAIT`] at most.
+fn wait_while(py: Python<'_>, condition: impl Fn() -> bool) {
+    let start = Instant::now();
+    while condition() && start.elapsed() < MAX_FORK_WAIT {
+        py.detach(|| std::thread::sleep(Duration::from_micros(100)));
+    }
 }
 
-/// Wait for the forks of other threads. Not in a callback: the core call around it, which
-/// the fork may be waiting for, has to finish.
+/// Wait for the forks of other threads. Not in a callback: the fork waits for the core call
+/// around it.
 fn wait_for_forks(py: Python<'_>) {
-    while FORKING.load(SeqCst) > 0 && ENTERED.get() == 0 && !IS_FORKING.get() {
-        nap(py);
+    if OWN_IN_CORE.get() == 0 && OWN_FORKING.get() == 0 {
+        wait_while(py, || FORKING.load(SeqCst) > 0);
     }
 }
 
@@ -184,10 +164,7 @@ impl Callback {
     where
         A: for<'py> PyCallArgs<'py>,
     {
-        Python::attach(|py| {
-            let _in_python = InPython::new();
-            read(&self.0.bind(py).call1(args())?)
-        })
+        Python::attach(|py| read(&self.0.bind(py).call1(args())?))
     }
 }
 

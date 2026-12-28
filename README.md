@@ -74,7 +74,9 @@ maturin develop
 - Fix more deadlocks between threads and callbacks: `export_json_updates`, `create_at`,
   `get_or_create_container`, `cmp_frontiers`, `find_id_spans_between` and indexing a list kept
   the GIL while they waited for the document.
-- A process forked with `os.fork()` while another thread uses Loro can use its documents.
+- A process forked with `os.fork()` while another thread uses Loro can use its documents. The
+  fork waits up to a second for the calls of other threads, including their callbacks. If one
+  takes longer, the document it uses may still hang in the child.
 
 ## 1.21.3
 
