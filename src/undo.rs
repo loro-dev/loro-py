@@ -71,6 +71,21 @@ impl UndoManager {
         self.0.set_max_undo_steps(size)
     }
 
+    /// Set the maximum bytes kept across the undo and redo stacks.
+    pub fn set_max_undo_bytes(&mut self, max_bytes: usize) {
+        self.0.set_max_undo_bytes(max_bytes)
+    }
+
+    /// Get the maximum retained bytes across the undo and redo stacks.
+    pub fn max_undo_bytes(&self) -> usize {
+        self.0.max_undo_bytes()
+    }
+
+    /// Get the estimated memory used by the undo and redo stacks, in bytes.
+    pub fn used_bytes(&self) -> usize {
+        self.0.used_bytes()
+    }
+
     /// Set the merge interval in ms. The default value is 0, which means no merge.
     pub fn set_merge_interval(&mut self, interval: i64) {
         self.0.set_merge_interval(interval)
@@ -122,6 +137,24 @@ impl UndoManager {
     /// Clear the undo stack and the redo stack
     pub fn clear(&self) {
         self.0.clear();
+    }
+
+    /// Ignore local edits and checkouts until `resume` is called.
+    ///
+    /// Remote changes are still tracked, so earlier steps stay valid. Close any open group
+    /// before pausing.
+    pub fn pause(&self) {
+        self.0.pause();
+    }
+
+    /// Resume recording after `pause`.
+    pub fn resume(&self) {
+        self.0.resume();
+    }
+
+    /// Whether the undo manager is paused.
+    pub fn is_paused(&self) -> bool {
+        self.0.is_paused()
     }
 
     /// Will start a new group of changes, all subsequent changes will be merged

@@ -5,7 +5,7 @@ use pyo3::{
     types::{PyBytes, PySlice, PyString},
     Bound, PyErr, PyRef,
 };
-use std::{fmt::Display, sync::Arc};
+use std::{borrow::Cow, fmt::Display, sync::Arc};
 
 use crate::{
     doc::LoroDoc,
@@ -190,8 +190,8 @@ impl LoroText {
 
     pub fn __contains__(&self, item: Bound<'_, PyAny>) -> PyResult<bool> {
         let text = self.0.to_string();
-        if let Ok(substr) = item.extract::<&str>() {
-            Ok(text.contains(substr))
+        if let Ok(substr) = item.extract::<Cow<'_, str>>() {
+            Ok(text.contains(substr.as_ref()))
         } else if let Ok(other) = item.extract::<PyRef<LoroText>>() {
             Ok(text.contains(&other.0.to_string()))
         } else {
@@ -201,8 +201,8 @@ impl LoroText {
 
     pub fn __add__(&self, other: Bound<'_, PyAny>) -> PyResult<String> {
         let mut result = self.0.to_string();
-        if let Ok(substr) = other.extract::<&str>() {
-            result.push_str(substr);
+        if let Ok(substr) = other.extract::<Cow<'_, str>>() {
+            result.push_str(&substr);
             Ok(result)
         } else if let Ok(other_text) = other.extract::<PyRef<LoroText>>() {
             result.push_str(&other_text.0.to_string());
@@ -213,7 +213,7 @@ impl LoroText {
     }
 
     pub fn __radd__(&self, other: Bound<'_, PyAny>) -> PyResult<String> {
-        if let Ok(prefix) = other.extract::<&str>() {
+        if let Ok(prefix) = other.extract::<Cow<'_, str>>() {
             Ok(format!("{}{}", prefix, self.0.to_string()))
         } else if let Ok(other_text) = other.extract::<PyRef<LoroText>>() {
             Ok(format!(

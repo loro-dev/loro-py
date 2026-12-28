@@ -22,6 +22,8 @@ pub fn register_class(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LoroDoc>()?;
     m.add_class::<Configure>()?;
     m.add_class::<ImportStatus>()?;
+    m.add_class::<ImportBlobOutcome>()?;
+    m.add_class::<ImportBatchDetail>()?;
     m.add_class::<PosQueryResult>()?;
     m.add_class::<EncodedBlobMode>()?;
     m.add_class::<ImportBlobMetadata>()?;
@@ -79,6 +81,16 @@ impl LoroDoc {
     pub fn fork_at(&self, frontiers: &Frontiers) -> PyLoroResult<Self> {
         let new_doc = self.doc.fork_at(&frontiers.into())?;
         Ok(Self { doc: new_doc })
+    }
+
+    /// Create a new `LoroDoc` from a snapshot exported with `ExportMode.Snapshot()`.
+    #[classmethod]
+    pub fn from_snapshot(
+        _cls: &Bound<'_, PyType>,
+        bytes: Bound<'_, PyBytes>,
+    ) -> PyLoroResult<Self> {
+        let doc = LoroDocInner::from_snapshot(bytes.as_bytes())?;
+        Ok(Self { doc })
     }
 
     /// Get the configurations of the document.
@@ -206,8 +218,8 @@ impl LoroDoc {
     /// > In a detached state, the document is not editable, and any `import` operations will be
     /// > recorded in the `OpLog` without being applied to the `DocState`.
     #[inline]
-    pub fn attach(&self) {
-        self.doc.attach()
+    pub fn attach(&self) -> PyLoroResult<()> {
+        Ok(self.doc.try_attach()?)
     }
 
     /// Checkout the `DocState` to a specific version.
@@ -233,8 +245,8 @@ impl LoroDoc {
     ///
     /// This has the same effect as `attach`.
     #[inline]
-    pub fn checkout_to_latest(&self) {
-        self.doc.checkout_to_latest()
+    pub fn checkout_to_latest(&self) -> PyLoroResult<()> {
+        Ok(self.doc.try_checkout_to_latest()?)
     }
 
     /// Compare the frontiers with the current OpLog's version.
@@ -276,6 +288,19 @@ impl LoroDoc {
         let vec_bytes: Vec<Vec<u8>> = bytes.into_iter().map(|b| b.as_bytes().to_vec()).collect();
         let status = self.doc.import_batch(&vec_bytes)?;
         Ok(ImportStatus::from(status))
+    }
+
+    /// Import a batch of updates/snapshots and report what happened to each blob.
+    ///
+    /// A blob that fails does not raise: its outcome is `ImportBlobOutcome.Failed`, and the
+    /// other blobs are still imported. If the batch cannot be applied to the state, the whole
+    /// batch is rolled back and `rollback_error` is set.
+    pub fn import_batch_detailed(
+        &self,
+        bytes: Vec<Bound<'_, PyBytes>>,
+    ) -> PyLoroResult<ImportBatchDetail> {
+        let vec_bytes: Vec<Vec<u8>> = bytes.into_iter().map(|b| b.as_bytes().to_vec()).collect();
+        Ok(self.doc.import_batch_detailed(&vec_bytes)?.into())
     }
 
     /// Get a [LoroMovableList] by container id.
@@ -1058,10 +1083,15 @@ impl LoroDoc {
     }
 
     /// Find the operation id spans that between the `from` version and the `to` version.
-    pub fn find_id_spans_between(&self, from: &Frontiers, to: &Frontiers) -> VersionVectorDiff {
-        self.doc
-            .find_id_spans_between(&from.into(), &to.into())
-            .into()
+    pub fn find_id_spans_between(
+        &self,
+        from: &Frontiers,
+        to: &Frontiers,
+    ) -> PyLoroResult<VersionVectorDiff> {
+        let diff = self
+            .doc
+            .try_find_id_spans_between(&from.into(), &to.into())?;
+        Ok(diff.into())
     }
 
     /// Subscribe to the first commit from a peer. Operations performed on the `LoroDoc` within this callback
@@ -1131,6 +1161,16 @@ impl LoroDoc {
     /// Only works on root containers (containers without parents).
     pub fn delete_root_container(&self, cid: ContainerID) {
         self.doc.delete_root_container(cid.into());
+    }
+
+    /// Delete the visible content of a root container and of every container nested in it,
+    /// and hide the root in this document, raising an error on failure.
+    ///
+    /// All or nothing: when it raises, the document is as it was before the call.
+    /// The deletions are ordinary operations that sync to other peers; hiding the root is
+    /// local to this document. The history keeps the original operations.
+    pub fn try_delete_root_container(&self, cid: ContainerID) -> PyLoroResult<()> {
+        Ok(self.doc.try_delete_root_container(cid.into())?)
     }
 
     /// Redacts sensitive content in JSON updates within the specified version range.
@@ -1231,7 +1271,7 @@ impl Configure {
 }
 
 #[pyclass(get_all, set_all, str)]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ImportStatus {
     pub success: VersionRange,
     pub pending: Option<VersionRange>,
@@ -1248,6 +1288,66 @@ impl From<loro::ImportStatus> for ImportStatus {
 }
 
 impl Display for ImportStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}
+
+/// What happened to one blob of `LoroDoc.import_batch_detailed`.
+#[pyclass(str)]
+#[derive(Debug, Clone)]
+pub enum ImportBlobOutcome {
+    /// The blob was imported.
+    Imported { status: ImportStatus },
+    /// The blob failed on its own; the other blobs were imported without it.
+    Failed { error: String },
+    /// The blob imported, but the whole batch was rolled back afterwards.
+    RolledBack {},
+}
+
+impl From<loro::ImportBlobOutcome> for ImportBlobOutcome {
+    fn from(value: loro::ImportBlobOutcome) -> Self {
+        match value {
+            loro::ImportBlobOutcome::Imported(status) => Self::Imported {
+                status: status.into(),
+            },
+            loro::ImportBlobOutcome::Failed(error) => Self::Failed {
+                error: error.to_string(),
+            },
+            loro::ImportBlobOutcome::RolledBack => Self::RolledBack {},
+        }
+    }
+}
+
+impl Display for ImportBlobOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}
+
+/// The result of `LoroDoc.import_batch_detailed`.
+#[pyclass(get_all, str)]
+#[derive(Debug, Clone)]
+pub struct ImportBatchDetail {
+    /// One outcome per blob, in the order the blobs were passed.
+    pub blobs: Vec<ImportBlobOutcome>,
+    /// The batch as a whole.
+    pub status: ImportStatus,
+    /// Why the whole batch was rolled back, if it was.
+    pub rollback_error: Option<String>,
+}
+
+impl From<loro::ImportBatchDetail> for ImportBatchDetail {
+    fn from(value: loro::ImportBatchDetail) -> Self {
+        Self {
+            blobs: value.blobs.into_iter().map(Into::into).collect(),
+            status: value.status.into(),
+            rollback_error: value.rollback_error.map(|e| e.to_string()),
+        }
+    }
+}
+
+impl Display for ImportBatchDetail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:?}", self)
     }

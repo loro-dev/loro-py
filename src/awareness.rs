@@ -138,6 +138,16 @@ impl EphemeralStore {
         self.0.keys()
     }
 
+    /// Whether there are no live entries. Deleted entries do not count.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether anything is stored, including deleted entries that have not expired yet.
+    pub fn has_entries(&self) -> bool {
+        self.0.has_entries()
+    }
+
     pub fn subscribe_local_updates(&self, callback: PyObject) -> Subscription {
         let subscription = self.0.subscribe_local_updates(Box::new(move |updates| {
             Python::with_gil(|py| {

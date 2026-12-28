@@ -182,6 +182,38 @@ class ImportStatus:
     success: VersionRange
     pending: typing.Optional[VersionRange]
 
+class ImportBlobOutcome:
+    r"""
+    What happened to one blob of `LoroDoc.import_batch_detailed`.
+    """
+    class Imported(ImportBlobOutcome):
+        r"""
+        The blob was imported.
+        """
+        status: ImportStatus
+
+    class Failed(ImportBlobOutcome):
+        r"""
+        The blob failed on its own; the other blobs were imported without it.
+        """
+        error: str
+
+    class RolledBack(ImportBlobOutcome):
+        r"""
+        The blob imported, but the whole batch was rolled back afterwards.
+        """
+
+class ImportBatchDetail:
+    r"""
+    The result of `LoroDoc.import_batch_detailed`.
+
+    `blobs` has one outcome per blob, in the order the blobs were passed.
+    `rollback_error` is set when the whole batch was rolled back.
+    """
+    blobs: list[ImportBlobOutcome]
+    status: ImportStatus
+    rollback_error: typing.Optional[str]
+
 class LoroCounter:
     id: ContainerID
     value: float
@@ -224,14 +256,6 @@ class LoroCounter:
         """
         ...
 
-    def convert_pos(
-        self, index: int, from_: "PositionType", to: "PositionType"
-    ) -> typing.Optional[int]:
-        r"""
-        Convert a position between coordinate systems.
-        """
-        ...
-
 class LoroDoc:
     config: Configure
     is_detached_editing_enabled: bool
@@ -254,6 +278,13 @@ class LoroDoc:
         **Important:** Loro is a pure library and does not handle network protocols.
         It is the responsibility of the user to manage the storage, loading, and synchronization
         of the bytes exported by Loro in a manner suitable for their specific environment.
+        """
+        ...
+
+    @classmethod
+    def from_snapshot(cls, bytes: bytes) -> LoroDoc:
+        r"""
+        Create a new `LoroDoc` from a snapshot exported with `ExportMode.Snapshot()`.
         """
         ...
 
@@ -416,7 +447,27 @@ class LoroDoc:
         """
         ...
 
-    def import_batch(self, bytes: typing.Sequence[bytes]) -> ImportStatus: ...
+    def import_batch(self, bytes: typing.Sequence[bytes]) -> ImportStatus:
+        r"""
+        Import a batch of updates/snapshots, in any order.
+
+        When a blob fails, this raises after importing the others. Use
+        `import_batch_detailed` to see what happened to each blob.
+        """
+        ...
+
+    def import_batch_detailed(
+        self, bytes: typing.Sequence[bytes]
+    ) -> ImportBatchDetail:
+        r"""
+        Import a batch of updates/snapshots and report what happened to each blob.
+
+        A blob that fails does not raise: its outcome is `ImportBlobOutcome.Failed`, and
+        the other blobs are still imported. If the batch cannot be applied to the state,
+        the whole batch is rolled back and `rollback_error` is set.
+        """
+        ...
+
     def get_movable_list(self, obj: ContainerId) -> LoroMovableList:
         r"""
         Get a [LoroMovableList] by container id.
@@ -980,6 +1031,17 @@ class LoroDoc:
         """
         ...
     
+    def try_delete_root_container(self, cid: ContainerID) -> None:
+        r"""
+        Delete the visible content of a root container and of every container nested in
+        it, and hide the root in this document, raising an error on failure.
+
+        All or nothing: when it raises, the document is as it was before the call.
+        The deletions are ordinary operations that sync to other peers; hiding the root
+        is local to this document. The history keeps the original operations.
+        """
+        ...
+
     def redact_json_updates(self, json: str, version_range: VersionRange) -> str:
         r"""
         Redacts sensitive content in JSON updates within the specified version range.
@@ -1303,6 +1365,11 @@ class LoroMap:
         ...
 
     def __contains__(self, key: str) -> bool: ...
+    def for_each(self, f: typing.Callable[[str, ValueOrContainer], None]) -> None:
+        r"""
+        Iterate over the key-value pairs of the map.
+        """
+        ...
 
     @typing.overload
     def __getitem__(self, key: str) -> ValueOrContainer: ...
@@ -1427,6 +1494,10 @@ class LoroMap:
 class LoroMovableList:
     id: ContainerID
     is_attached: bool
+    @typing.overload
+    def __getitem__(self, index: int) -> ValueOrContainer: ...
+    @typing.overload
+    def __getitem__(self, index: slice) -> list[ValueOrContainer]: ...
     def __new__(
         cls,
     ): ...
@@ -1665,6 +1736,14 @@ class LoroText:
     def __getitem__(self, index: int) -> str: ...
     @typing.overload
     def __getitem__(self, index: slice) -> str: ...
+
+    def convert_pos(
+        self, index: int, from_: "PositionType", to: "PositionType"
+    ) -> typing.Optional[int]:
+        r"""
+        Convert a position between coordinate systems.
+        """
+        ...
     def __contains__(self, item: typing.Any) -> bool: ...
     def __add__(self, other: typing.Union[str, "LoroText"]) -> str: ...
     def __radd__(self, other: typing.Union[str, "LoroText"]) -> str: ...
@@ -2252,22 +2331,6 @@ class LoroUnknown:
         Get the LoroDoc of the container.
         """
         ...
-    
-    def subscribe(self, callback: typing.Callable[[DiffEvent], None]) -> typing.Optional[Subscription]:
-        r"""
-        Subscribe the events of a container.
-        
-        The callback will be invoked when the container is changed.
-        Returns a subscription that can be used to unsubscribe.
-        
-        The events will be emitted after a transaction is committed. A transaction is committed when:
-        
-        - `doc.commit()` is called.
-        - `doc.export(mode)` is called.
-        - `doc.import(data)` is called.
-        - `doc.checkout(version)` is called.
-        """
-        ...
 
 class MapDelta:
     updated: dict[str, typing.Optional[ValueOrContainer]]
@@ -2399,6 +2462,45 @@ class UndoManager:
     def set_max_undo_steps(self, size: int) -> None:
         r"""
         Set the maximum number of undo steps. The default value is 100.
+        """
+        ...
+
+    def set_max_undo_bytes(self, max_bytes: int) -> None:
+        r"""
+        Set the maximum bytes kept across the undo and redo stacks.
+        """
+        ...
+
+    def max_undo_bytes(self) -> int:
+        r"""
+        Get the maximum bytes kept across the undo and redo stacks.
+        """
+        ...
+
+    def used_bytes(self) -> int:
+        r"""
+        Get the estimated memory used by the undo and redo stacks, in bytes.
+        """
+        ...
+
+    def pause(self) -> None:
+        r"""
+        Ignore local edits and checkouts until `resume` is called.
+
+        Remote changes are still tracked, so earlier steps stay valid. Close any open
+        group before pausing.
+        """
+        ...
+
+    def resume(self) -> None:
+        r"""
+        Resume recording after `pause`.
+        """
+        ...
+
+    def is_paused(self) -> bool:
+        r"""
+        Whether the undo manager is paused.
         """
         ...
 
@@ -2862,6 +2964,18 @@ class EphemeralStore:
     def keys(self) -> list[str]:
         r"""
         Get all keys in the store.
+        """
+        ...
+
+    def is_empty(self) -> bool:
+        r"""
+        Whether there are no live entries. Deleted entries do not count.
+        """
+        ...
+
+    def has_entries(self) -> bool:
+        r"""
+        Whether anything is stored, including deleted entries that have not expired yet.
         """
         ...
 

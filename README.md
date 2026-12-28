@@ -69,6 +69,30 @@ pip install maturin
 maturin develop
 ```
 
+## 1.21.3
+
+Uses Loro core 1.21.3, up from 1.19.0 in the previous complete release on PyPI.
+
+New APIs:
+
+- `LoroDoc.import_batch_detailed()` reports what happened to each blob of a batch.
+- `LoroDoc.try_delete_root_container()` raises when the deletion fails.
+- `LoroDoc.from_snapshot()` creates a document from a snapshot.
+- `UndoManager.pause()`, `resume()` and `is_paused()`, plus `set_max_undo_bytes()`,
+  `max_undo_bytes()` and `used_bytes()`.
+- `EphemeralStore.is_empty()` and `has_entries()`.
+
+Changed behavior:
+
+- `UndoManager.undo()` and `redo()` revert only this peer's edits that are still in
+  effect, and skip steps that would change nothing. One call can remove several steps
+  from the stack, and `on_pop` runs only for the step that is performed.
+- `attach()`, `checkout_to_latest()` and `find_id_spans_between()` raise a regular
+  Loro error instead of a Rust panic.
+
+Packaging: each platform now ships one abi3 wheel for CPython 3.8 and later, instead
+of one wheel per Python version.
+
 ## 1.19.0
 
 Uses the published Loro core 1.19.0. Existing Python APIs and the supported wheel platform matrix are retained. The release lockfile selects `loro-internal` 1.19.1 so native 32-bit targets accept their smaller rich-text tracker layout.

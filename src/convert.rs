@@ -50,7 +50,7 @@ pub fn pyobject_to_container_id(
     ty: ContainerType,
 ) -> PyResult<loro::ContainerID> {
     if let Ok(value) = obj.downcast::<PyString>() {
-        return Ok(loro::ContainerID::new_root(value.to_str()?, ty.into()));
+        return Ok(loro::ContainerID::new_root(&value.to_cow()?, ty.into()));
     }
     if let Ok(value) = obj.downcast::<ContainerID>() {
         return Ok(loro::ContainerID::from(value.get()));
