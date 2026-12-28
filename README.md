@@ -90,6 +90,9 @@ Changed behavior:
 - `attach()`, `checkout_to_latest()` and `find_id_spans_between()` raise a regular
   Loro error instead of a Rust panic.
 
+Packaging: each platform now ships one abi3 wheel for CPython 3.8 and later, instead
+of one wheel per Python version.
+
 ## 1.19.0
 
 Uses the published Loro core 1.19.0. Existing Python APIs and the supported wheel platform matrix are retained. The release lockfile selects `loro-internal` 1.19.1 so native 32-bit targets accept their smaller rich-text tracker layout.
