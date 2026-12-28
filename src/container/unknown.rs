@@ -1,6 +1,7 @@
 use loro::{ContainerTrait, LoroUnknown as LoroUnknownInner};
 use pyo3::prelude::*;
 
+use crate::gil::{core, quick};
 use crate::{doc::LoroDoc, value::ContainerID};
 
 #[pyclass(frozen)]
@@ -12,10 +13,10 @@ impl LoroUnknown {
     /// Get the container id.
     #[getter]
     pub fn id(&self) -> ContainerID {
-        self.0.id().into()
+        quick(|| self.0.id()).into()
     }
 
     pub fn doc(&self) -> Option<LoroDoc> {
-        self.0.doc().map(|doc| doc.into())
+        core(|| self.0.doc()).map(|doc| doc.into())
     }
 }
