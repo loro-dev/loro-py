@@ -62,9 +62,9 @@ pub fn pyobject_to_container_id(
 /// Lists and maps in a value from Python can be nested this deep, like Python's recursion limit.
 /// Without a limit, a list that contains itself would use up the memory.
 const MAX_DEPTH: usize = 1000;
-/// Other clients can write deeper values. Python 3.13 can run out of stack when it frees objects
-/// that are nested about 10000 deep on a thread with a small stack, which ends the process.
-const MAX_DEPTH_TO_PYTHON: usize = 5000;
+/// Other clients can write deeper values. Python 3.13 recurses when it frees nested objects: on
+/// a thread with a 512 KB stack (the default on macOS), a dict 4800 levels deep ended the process.
+const MAX_DEPTH_TO_PYTHON: usize = 2000;
 
 fn too_deep() -> PyErr {
     PyRecursionError::new_err("LoroValue is nested too deeply or contains itself")
