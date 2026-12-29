@@ -1,0 +1,288 @@
+import signal
+import subprocess
+import sys
+import threading
+
+import pytest
+from loro import (
+    ID,
+    AbsolutePosition,
+    CursorWithPos,
+    EphemeralStore,
+    ExportMode,
+    LoroDoc,
+    Side,
+    UndoItemMeta,
+    UndoManager,
+)
+
+
+class Boom(Exception):
+    pass
+
+
+def boom(*_args):
+    raise Boom("from the callback")
+
+
+def new_doc():
+    doc = LoroDoc()
+    doc.peer_id = 1
+    doc.get_text("t").insert(0, "a")
+    doc.get_map("m").insert("k", 1)
+    for name in ("l", "ml"):
+        container = doc.get_list(name) if name == "l" else doc.get_movable_list(name)
+        container.push(1)
+        container.push(2)
+    doc.commit()
+    return doc
+
+
+def edit(doc):
+    doc.get_text("t").insert(0, "b")
+    doc.commit()
+
+
+def set_peer(doc):
+    doc.peer_id = 9
+
+
+def first_commit_of_a_peer(doc):
+    doc.peer_id = 5
+    edit(doc)
+
+
+def set_map(doc):
+    doc.get_map("m").insert("k", 2)
+    doc.commit()
+
+
+@pytest.mark.parametrize(
+    "subscribe, act",
+    [
+        (lambda doc: doc.subscribe_root(boom), edit),
+        (lambda doc: doc.get_text("t").subscribe(boom), edit),
+        (lambda doc: doc.subscribe(doc.get_text("t").id, boom), edit),
+        (lambda doc: doc.subscribe_local_update(boom), edit),
+        (lambda doc: doc.subscribe_pre_commit(boom), edit),
+        (lambda doc: doc.subscribe_peer_id_change(boom), set_peer),
+        (lambda doc: doc.subscribe_first_commit_from_peer(boom), first_commit_of_a_peer),
+        (lambda doc: doc.subscribe_jsonpath("$.m.k", boom), set_map),
+    ],
+)
+def test_the_caller_gets_the_exception_of_a_subscriber(subscribe, act):
+    doc = new_doc()
+    seen = []
+    subscription = subscribe(doc)
+    other = doc.subscribe_root(seen.append)
+    with pytest.raises(Boom, match="from the callback"):
+        act(doc)
+    # The commit is done, and nothing is left over for the next call.
+    subscription.unsubscribe()
+    edit(doc)
+    assert doc.get_text("t").to_string().startswith("b")
+    assert seen
+    replica = LoroDoc()
+    replica.import_(doc.export(ExportMode.Snapshot()))
+    assert replica.get_deep_value() == doc.get_deep_value()
+    other.unsubscribe()
+
+
+def test_the_operation_completes_before_the_exception_is_raised():
+    doc = new_doc()
+    other = LoroDoc()
+    other.get_text("t").insert(0, "x")
+    other.commit()
+    subscription = doc.subscribe_root(boom)
+    with pytest.raises(Boom):
+        doc.import_(other.export(ExportMode.Snapshot()))
+    assert "x" in doc.get_text("t").to_string()
+    subscription.unsubscribe()
+
+
+def test_for_each_and_travel_stop_at_an_exception():
+    doc = new_doc()
+    calls = []
+
+    def fail(*args):
+        calls.append(args)
+        raise Boom()
+
+    for run in (
+        lambda: doc.get_list("l").for_each(fail),
+        lambda: doc.get_movable_list("ml").for_each(fail),
+        lambda: doc.get_map("m").for_each(fail),
+        lambda: doc.travel_change_ancestors([ID(1, 0)], fail),
+    ):
+        calls.clear()
+        with pytest.raises(Boom):
+            run()
+        assert len(calls) == 1
+
+
+def test_undo_listeners_and_ephemeral_store():
+    doc = new_doc()
+    undo = UndoManager(doc)
+    undo.set_on_push(boom)
+    with pytest.raises(Boom):
+        edit(doc)
+    undo.set_on_pop(boom)
+    with pytest.raises(Boom):
+        undo.undo()
+    assert doc.get_text("t").to_string() == "a"
+
+    store = EphemeralStore(1000)
+    subscriptions = [store.subscribe(boom), store.subscribe_local_updates(boom)]
+    with pytest.raises(Boom):
+        store.set("k", 1)
+    assert store.get("k") == 1
+    del subscriptions
+
+
+def test_a_nested_call_raises_in_the_callback_that_made_it():
+    doc = new_doc()
+    other = new_doc()
+    caught = []
+    inner = other.subscribe_root(boom)
+
+    def callback(_event):
+        try:
+            edit(other)
+        except Boom as error:
+            caught.append(error)
+
+    outer = doc.subscribe_root(callback)
+    edit(doc)
+    assert len(caught) == 1
+
+    # What the outer callback raises after it still reaches its own caller.
+    def callback_that_raises(event):
+        callback(event)
+        raise KeyError("outer")
+
+    outer_that_raises = doc.subscribe_root(callback_that_raises)
+    with pytest.raises(KeyError, match="outer"):
+        edit(doc)
+    assert len(caught) == 3
+    del inner, outer, outer_that_raises
+
+
+def test_a_result_of_the_wrong_type_is_a_type_error():
+    doc = new_doc()
+    subscription = doc.subscribe_local_update(lambda _bytes: "yes")
+    with pytest.raises(TypeError):
+        edit(doc)
+    subscription.unsubscribe()
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="needs setitimer")
+def test_ctrl_c_in_a_callback_is_a_keyboard_interrupt():
+    script = """
+import signal, time
+from loro import LoroDoc
+doc = LoroDoc()
+sub = doc.subscribe_root(lambda _: time.sleep(5))
+signal.signal(signal.SIGALRM, signal.default_int_handler)
+signal.setitimer(signal.ITIMER_REAL, 0.2)
+doc.get_text("t").insert(0, "a")
+try:
+    doc.commit()
+except KeyboardInterrupt:
+    print("interrupted")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], stdout=subprocess.PIPE, timeout=30
+    )
+    assert result.stdout.strip() == b"interrupted"
+
+
+def test_on_push_metadata_reaches_on_pop():
+    doc = new_doc()
+    text = doc.get_text("t")
+    undo = UndoManager(doc)
+    position = AbsolutePosition(0, Side.Left)
+
+    def on_push(_kind, _span, _event):
+        cursor = text.get_cursor(0, Side.Left)
+        return UndoItemMeta({"n": 1}, [CursorWithPos(cursor, position)])
+
+    popped = []
+    undo.set_on_push(on_push)
+    undo.set_on_pop(lambda _kind, _span, meta: popped.append(meta))
+    edit(doc)
+    assert undo.top_undo_value() == {"n": 1}
+    undo.undo()
+    assert popped[0].value == {"n": 1}
+    assert popped[0].cursors[0].pos.pos == 0
+
+    undo.set_on_push(lambda *_args: None)
+    edit(doc)
+    assert undo.top_undo_value() is None
+    assert undo.undo()
+
+
+def nest(depth):
+    value = 1
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_a_value_that_contains_itself_is_an_error():
+    # In a subprocess: it used to crash.
+    script = """
+import threading
+from loro import LoroDoc
+def nest(depth):
+    value = 1
+    for i in range(depth):
+        value = [value] if i % 2 else {"k": value}
+    return value
+def check():
+    m = LoroDoc().get_map("m")
+    a = []; a.append(a)
+    d = {}; d["k"] = [d]
+    for value in (a, d, nest(100000)):
+        try:
+            m.insert("k", value)
+        except RecursionError:
+            pass
+        else:
+            raise SystemExit("no error")
+    m.insert("k", nest(5000))
+    value = m.get("k").value
+    for i in reversed(range(5000)):
+        value = value[0] if i % 2 else value["k"]
+    assert value == 1
+    print("ok", flush=True)
+check()
+threading.stack_size(512 * 1024)  # like macOS
+t = threading.Thread(target=check); t.start(); t.join()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], stdout=subprocess.PIPE, timeout=60
+    )
+    assert result.stdout.split() == [b"ok", b"ok"]
+
+
+def test_the_exception_goes_to_the_thread_that_ran_the_callback():
+    doc = new_doc()
+    subscription = doc.subscribe_root(boom)
+    raised = []
+
+    def work():
+        for _ in range(100):
+            doc.get_text("t").insert(0, "x")
+            try:
+                doc.commit()
+            except Boom:
+                raised.append(1)
+
+    threads = [threading.Thread(target=work) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert raised
+    subscription.unsubscribe()
+    edit(doc)

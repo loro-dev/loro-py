@@ -47,14 +47,17 @@ impl LoroMap {
 
     /// Iterate over the key-value pairs of the map.
     // TODO: why valueOrHandler?
-    pub fn for_each(&self, f: Py<PyAny>) {
+    pub fn for_each(&self, f: Py<PyAny>) -> PyResult<()> {
         let f = Callback::new(f);
+        let mut is_ok = true;
         core(|| {
             self.0.for_each(|key, v| {
-                f.call(|| (key, ValueOrContainer::from(v)), |_| Ok(()))
-                    .unwrap();
+                // Stop calling it once it raises.
+                let args = || (key, ValueOrContainer::from(v));
+                is_ok = is_ok && f.call(args, |_| Ok(())).is_some();
             })
-        })
+        })?;
+        Ok(())
     }
 
     /// Insert a key-value pair into the map.
@@ -204,8 +207,8 @@ impl LoroMap {
         quick(|| self.0.get_last_editor(key))
     }
 
-    pub fn doc(&self) -> Option<LoroDoc> {
-        core(|| self.0.doc()).map(|doc| doc.into())
+    pub fn doc(&self) -> PyResult<Option<LoroDoc>> {
+        Ok(core(|| self.0.doc())?.map(|doc| doc.into()))
     }
 
     /// Subscribe the events of a container.
@@ -219,13 +222,13 @@ impl LoroMap {
     /// - `doc.export(mode)` is called.
     /// - `doc.import(data)` is called.
     /// - `doc.checkout(version)` is called.
-    pub fn subscribe(&self, callback: Py<PyAny>) -> Option<Subscription> {
+    pub fn subscribe(&self, callback: Py<PyAny>) -> PyResult<Option<Subscription>> {
         let callback = Callback::new(callback);
         let subscription = core(|| {
             self.0.subscribe(Arc::new(move |e| {
-                callback.call(|| (DiffEvent::from(e),), |_| Ok(())).unwrap();
+                callback.call(|| (DiffEvent::from(e),), |_| Ok(()));
             }))
-        });
-        subscription.map(|s| s.into())
+        })?;
+        Ok(subscription.map(|s| s.into()))
     }
 }

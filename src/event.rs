@@ -1,4 +1,4 @@
-use crate::gil::core;
+use crate::gil::{core, core_in_drop};
 use crate::value::{ContainerID, LoroValue, TreeID, TreeParentId, ValueOrContainer};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
@@ -420,24 +420,29 @@ pub struct Subscription(pub(crate) Mutex<Option<loro::Subscription>>);
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        self.unsubscribe();
+        let s = self.0.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(s) = s {
+            core_in_drop(|| s.unsubscribe());
+        }
     }
 }
 
 #[pymethods]
 impl Subscription {
-    pub fn detach(&self) {
+    pub fn detach(&self) -> PyResult<()> {
         let s = self.0.lock().unwrap().take();
         if let Some(s) = s {
-            core(|| s.detach());
-        }
+            core(|| s.detach())?;
+        };
+        Ok(())
     }
 
-    pub fn unsubscribe(&self) {
+    pub fn unsubscribe(&self) -> PyResult<()> {
         let s = self.0.lock().unwrap().take();
         if let Some(s) = s {
-            core(|| s.unsubscribe());
-        }
+            core(|| s.unsubscribe())?;
+        };
+        Ok(())
     }
 
     #[pyo3(signature = (*_args, **_kwargs))]
@@ -447,8 +452,7 @@ impl Subscription {
         _args: &Bound<'_, PyTuple>,
         _kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
-        self.unsubscribe();
-        Ok(())
+        self.unsubscribe()
     }
 }
 

@@ -16,7 +16,7 @@ impl LoroUnknown {
         quick(|| self.0.id()).into()
     }
 
-    pub fn doc(&self) -> Option<LoroDoc> {
-        core(|| self.0.doc()).map(|doc| doc.into())
+    pub fn doc(&self) -> PyResult<Option<LoroDoc>> {
+        Ok(core(|| self.0.doc())?.map(|doc| doc.into()))
     }
 }

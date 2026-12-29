@@ -71,6 +71,13 @@ maturin develop
 
 ## Unreleased
 
+- An exception raised in a callback reaches the caller as it is. It used to become a
+  `pyo3_runtime.PanicException`, so Ctrl-C in a callback did not raise `KeyboardInterrupt`.
+  The operation is completed and the other subscribers are called before it is raised.
+- `UndoManager.set_on_push()` can be used: `UndoItemMeta`, `CursorWithPos` and
+  `AbsolutePosition` are exported and have constructors, and the callback may return `None`.
+- Values nested more than 10000 levels deep, such as a list that contains itself, raise
+  `RecursionError`. They used to crash the process.
 - Fix more deadlocks between threads and callbacks: `export_json_updates`, `create_at`,
   `get_or_create_container`, `cmp_frontiers`, `find_id_spans_between` and indexing a list kept
   the GIL while they waited for the document.

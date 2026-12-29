@@ -19,7 +19,7 @@
 //! free-threading support: Python then enables the GIL when it imports loro. Always release
 //! the GIL here before changing that.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -148,9 +148,65 @@ fn enter<T: Ungil>(may_call_python: bool, f: impl FnOnce() -> T + Ungil) -> T {
     })
 }
 
-/// Call into the core. The call may run Python callbacks.
-pub fn core<T: Ungil>(f: impl FnOnce() -> T + Ungil) -> T {
-    enter(true, f)
+thread_local! {
+    /// What callbacks of the innermost [`core`] call on this thread raised. `None` outside of
+    /// such a call.
+    static RAISED: RefCell<Option<Option<PyErr>>> = const { RefCell::new(None) };
+}
+
+/// Collects what callbacks raise. A callback can call Loro, so these nest: it holds what the
+/// call around it has collected, and dropping it puts that back.
+struct Raised(Option<Option<PyErr>>);
+
+impl Raised {
+    fn collect() -> Self {
+        Self(RAISED.replace(Some(None)))
+    }
+
+    fn finish(self) -> Option<PyErr> {
+        RAISED.take().flatten()
+    }
+}
+
+impl Drop for Raised {
+    fn drop(&mut self) {
+        // Drops an exception if the core panicked: the caller gets that panic.
+        RAISED.set(self.0.take());
+    }
+}
+
+/// Keep the exception for the end of the [`core`] call around the callback. The core is not
+/// told: it completes its operation, and the other subscribers get the event too. Python
+/// can raise only one exception, so it prints any further ones.
+fn raise_later(py: Python<'_>, error: PyErr) {
+    let rest = RAISED.with_borrow_mut(|raised| match raised {
+        Some(first @ None) => {
+            *first = Some(error);
+            None
+        }
+        _ => Some(error),
+    });
+    if let Some(error) = rest {
+        error.write_unraisable(py, None);
+    }
+}
+
+/// Call into the core. The call may run Python callbacks. Fails with the exception that one
+/// of them raised, after the operation is done.
+pub fn core<T: Ungil>(f: impl FnOnce() -> T + Ungil) -> PyResult<T> {
+    let raised = Raised::collect();
+    let result = enter(true, f);
+    match raised.finish() {
+        Some(error) => Err(error),
+        None => Ok(result),
+    }
+}
+
+/// [`core`] for a destructor, which cannot raise. Python prints the exception.
+pub fn core_in_drop(f: impl FnOnce() + Ungil) {
+    if let Err(error) = core(f) {
+        Python::attach(|py| error.write_unraisable(py, None));
+    }
 }
 
 /// Call into the core for an operation that never commits, emits events or runs a callback,
@@ -170,16 +226,20 @@ impl Callback {
         Self(callable)
     }
 
-    /// Take the GIL, build the arguments, call the callable and read its result.
+    /// Take the GIL, build the arguments, call the callable and read its result. `None` if
+    /// that raised an exception, which [`core`] then raises.
     pub fn call<A, R>(
         &self,
         args: impl FnOnce() -> A,
         read: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<R>,
-    ) -> PyResult<R>
+    ) -> Option<R>
     where
         A: for<'py> PyCallArgs<'py>,
     {
-        Python::attach(|py| read(&self.0.bind(py).call1(args())?))
+        Python::attach(|py| {
+            let result = self.0.bind(py).call1(args()).and_then(|r| read(&r));
+            result.map_err(|error| raise_later(py, error)).ok()
+        })
     }
 }
 

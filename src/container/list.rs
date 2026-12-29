@@ -104,13 +104,18 @@ impl LoroList {
     }
 
     /// Iterate over the elements of the list.
-    pub fn for_each(&self, f: Py<PyAny>) {
+    pub fn for_each(&self, f: Py<PyAny>) -> PyResult<()> {
         let f = Callback::new(f);
+        let mut is_ok = true;
         core(|| {
             self.0.for_each(&mut |v| {
-                f.call(|| (ValueOrContainer::from(v),), |_| Ok(())).unwrap();
+                // Stop calling it once it raises.
+                is_ok = is_ok
+                    && f.call(|| (ValueOrContainer::from(v),), |_| Ok(()))
+                        .is_some();
             })
-        })
+        })?;
+        Ok(())
     }
 
     pub fn __getitem__<'py>(
@@ -326,8 +331,8 @@ impl LoroList {
         quick(|| self.0.get_id_at(pos)).map(ID::from)
     }
 
-    pub fn doc(&self) -> Option<LoroDoc> {
-        core(|| self.0.doc()).map(|doc| doc.into())
+    pub fn doc(&self) -> PyResult<Option<LoroDoc>> {
+        Ok(core(|| self.0.doc())?.map(|doc| doc.into()))
     }
 
     /// Subscribe the events of a container.
@@ -341,13 +346,13 @@ impl LoroList {
     /// - `doc.export(mode)` is called.
     /// - `doc.import(data)` is called.
     /// - `doc.checkout(version)` is called.
-    pub fn subscribe(&self, callback: Py<PyAny>) -> Option<Subscription> {
+    pub fn subscribe(&self, callback: Py<PyAny>) -> PyResult<Option<Subscription>> {
         let callback = Callback::new(callback);
         let subscription = core(|| {
             self.0.subscribe(Arc::new(move |e| {
-                callback.call(|| (DiffEvent::from(e),), |_| Ok(())).unwrap();
+                callback.call(|| (DiffEvent::from(e),), |_| Ok(()));
             }))
-        });
-        subscription.map(|s| s.into())
+        })?;
+        Ok(subscription.map(|s| s.into()))
     }
 }
