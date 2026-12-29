@@ -11,6 +11,7 @@ from loro import (
     EphemeralStore,
     ExportMode,
     LoroDoc,
+    LoroMap,
     Side,
     UndoItemMeta,
     UndoManager,
@@ -329,7 +330,7 @@ t = threading.Thread(target=check); t.start(); t.join()
     assert result.stdout.split() == [str(depth > 2000).encode(), b"True"]
 
 
-@pytest.mark.parametrize("last", ["doc", "container", "undo"])
+@pytest.mark.parametrize("last", ["doc", "container", "undo", "diff"])
 def test_an_exception_while_the_last_handle_is_dropped(last, monkeypatch):
     printed = []
     monkeypatch.setattr(sys, "unraisablehook", lambda e: printed.append(e.exc_type))
@@ -339,8 +340,16 @@ def test_an_exception_while_the_last_handle_is_dropped(last, monkeypatch):
 
     def drop_another_document(_):
         doc = LoroDoc()
+        empty = doc.state_frontiers
+        doc.get_list("l").push_container(LoroMap())
+        doc.commit()
+        handles = {
+            "doc": doc,
+            "container": doc.get_text("t"),
+            "undo": UndoManager(doc),
+            "diff": doc.diff(empty, doc.state_frontiers),
+        }
         doc.subscribe_root(fail).detach()
-        handles = {"doc": doc, "container": doc.get_text("t"), "undo": UndoManager(doc)}
         handles["container"].insert(0, "a")
         handle = handles[last]
         del doc, handles

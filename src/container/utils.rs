@@ -141,15 +141,16 @@ pub fn replace_items(py: Python<'_>, list: &impl AnyList, edits: Vec<Replace>) -
         }
         Ok(())
     };
+    // Deleting nothing fails if the document cannot be edited. So an empty edit fails too, and
+    // in a pre-commit callback this returns before `doc` and `apply_diff`, which panic there.
+    quick(|| list.delete(0, 0))?;
     if let Some(result) = if_alone(py, replace) {
         return Ok(result?);
     }
-    // `apply_diff` skips a deleted container, and it and `doc` panic in a pre-commit callback, so first get
-    // the error that an edit has: deleting nothing fails if the document cannot be edited.
-    quick(|| list.delete(0, 0))?;
     let Some(doc) = quick(|| list.doc()) else {
         return Ok(quick(replace)?);
     };
+    // `apply_diff` skips a deleted container. An edit fails.
     if quick(|| list.is_deleted()) {
         return Ok(quick(replace)?);
     }

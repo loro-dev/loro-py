@@ -1,5 +1,5 @@
 use crate::convert::is_too_deep_to_print;
-use crate::gil::{core, core_in_drop};
+use crate::gil::{core, core_in_drop, Handle};
 use crate::value::{ContainerID, LoroValue, TreeID, TreeParentId, ValueOrContainer};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
@@ -459,7 +459,8 @@ impl Subscription {
 
 #[pyclass(str, from_py_object)]
 #[derive(Debug, Clone, Default)]
-pub struct DiffBatch(loro::event::DiffBatch);
+/// Its containers keep their document alive.
+pub struct DiffBatch(Handle<loro::event::DiffBatch>);
 
 fn is_value_too_deep_to_print(value: &loro::ValueOrContainer) -> bool {
     matches!(value, loro::ValueOrContainer::Value(value) if is_too_deep_to_print(value))
@@ -492,7 +493,7 @@ impl fmt::Display for DiffBatch {
         if is_too_deep {
             return write!(f, "DiffBatch(..)");
         }
-        write!(f, "DiffBatch({:?})", self.0)
+        write!(f, "DiffBatch({:?})", *self.0)
     }
 }
 
@@ -532,12 +533,12 @@ impl DiffBatch {
 
 impl From<DiffBatch> for loro::event::DiffBatch {
     fn from(value: DiffBatch) -> Self {
-        value.0
+        value.0.into_inner()
     }
 }
 
 impl From<loro::event::DiffBatch> for DiffBatch {
     fn from(value: loro::event::DiffBatch) -> Self {
-        Self(value)
+        Self(value.into())
     }
 }

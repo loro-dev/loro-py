@@ -109,23 +109,24 @@ def run_during_a_callback(doc, *targets):
 
 @KINDS
 def test_a_slice_does_not_mix_versions(kind):
+    size = 2000
     doc = LoroDoc()
     items = getattr(doc, "get_" + kind)("l")
-    for i in range(300):
+    for i in range(size):
         items.push(i)
     done, inserted = threading.Event(), []
 
     def insert():
         while not done.is_set():
-            items.insert(0, 300 + len(inserted))
+            items.insert(0, size + len(inserted))
             items.delete(len(items) - 1, 1)
             inserted.append(1)
 
     def read():
         try:
-            while len(inserted) < 200:
+            while len(inserted) < 1000:
                 values = [v.value for v in items[:]]
-                assert len(set(values)) == len(values) and len(values) in (300, 301)
+                assert len(set(values)) == len(values) and len(values) in (size, size + 1)
         finally:
             done.set()
 
@@ -194,11 +195,11 @@ def test_threads_that_assign_the_same_item_keep_the_others(kind, assign):
     items.push("keep")
 
     def write():
-        for i in range(500):
+        for i in range(2000):
             assign(items, i)
 
     run_during_a_callback(doc, write, write)
-    assert items.get_value() == [499, "keep"]
+    assert items.get_value() == [1999, "keep"]
 
 
 @KINDS
@@ -219,8 +220,12 @@ def delete_first_slice(items, _value):
     del items[:1]
 
 
+def set_empty_slice(items, _value):
+    items[:0] = []
+
+
 @KINDS
-@pytest.mark.parametrize("edit", [set_first, set_first_slice, delete_first_slice])
+@pytest.mark.parametrize("edit", [set_first, set_first_slice, delete_first_slice, set_empty_slice])
 def test_an_edit_that_is_not_allowed_fails_the_same_way_next_to_other_threads(kind, edit):
     def check(case):
         doc = LoroDoc()
@@ -248,6 +253,10 @@ def test_an_edit_that_is_not_allowed_fails_the_same_way_next_to_other_threads(ki
             doc.get_map("m").insert("k", 1)
             doc.commit()
             subscription.unsubscribe()
+        if case == "deleted" and edit is set_empty_slice:
+            # It changes nothing, so it does not notice.
+            assert not errors
+            return None
         assert len(errors) == 1 and "Panic" not in errors[0][0].__name__, (case, errors)
         return errors[0][0], re.sub(r"\d{5,}", "", errors[0][1])
 

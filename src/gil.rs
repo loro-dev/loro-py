@@ -22,7 +22,7 @@
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::mem::ManuallyDrop;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -242,8 +242,8 @@ pub fn core_in_drop(f: impl FnOnce() + Ungil) {
     }
 }
 
-/// A handle of the core that keeps its document alive: a document, a container or an undo
-/// manager. Dropping the last one commits the pending edits, which can run callbacks.
+/// A handle of the core that keeps its document alive: a document, a container, an undo
+/// manager or a diff with containers. Dropping the last one commits the pending edits, which can run callbacks.
 pub struct Handle<T: Send>(ManuallyDrop<T>);
 
 impl<T: Send> Handle<T> {
@@ -265,6 +265,12 @@ impl<T: Send> Deref for Handle<T> {
 
     fn deref(&self) -> &T {
         &self.0
+    }
+}
+
+impl<T: Send> DerefMut for Handle<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
     }
 }
 
