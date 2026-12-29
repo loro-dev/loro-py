@@ -8,7 +8,7 @@ use pyo3::{
 };
 
 use crate::container::utils::{py_any_to_loro_values, slice_indices_positions, SliceOrInt};
-use crate::gil::{core, quick, Callback};
+use crate::gil::{core, quick, Callback, Handle};
 use crate::{
     doc::LoroDoc,
     err::{PyLoroError, PyLoroResult},
@@ -20,7 +20,7 @@ use super::{Container, Cursor, Side};
 
 #[pyclass(frozen, sequence, from_py_object)]
 #[derive(Debug, Clone, Default)]
-pub struct LoroList(pub LoroListInner);
+pub struct LoroList(pub Handle<LoroListInner>);
 
 #[pymethods]
 impl LoroList {

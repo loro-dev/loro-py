@@ -7,7 +7,7 @@ use pyo3::{
 };
 use std::{borrow::Cow, fmt::Display, sync::Arc};
 
-use crate::gil::{core, quick, Callback};
+use crate::gil::{core, quick, Callback, Handle};
 use crate::{
     doc::LoroDoc,
     err::{PyLoroError, PyLoroResult},
@@ -25,7 +25,7 @@ pub fn register_class(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone, Default)]
-pub struct LoroText(pub LoroTextInner);
+pub struct LoroText(pub Handle<LoroTextInner>);
 
 #[pymethods]
 impl LoroText {

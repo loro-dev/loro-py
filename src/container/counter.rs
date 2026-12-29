@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::gil::{core, quick, Callback};
+use crate::gil::{core, quick, Callback, Handle};
 use crate::{
     doc::LoroDoc,
     err::PyLoroResult,
@@ -24,7 +24,7 @@ impl LoroCounter {
 
 #[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone, Default)]
-pub struct LoroCounter(pub LoroCounterInner);
+pub struct LoroCounter(pub Handle<LoroCounterInner>);
 
 #[pymethods]
 impl LoroCounter {

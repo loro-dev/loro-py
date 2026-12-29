@@ -20,6 +20,9 @@
 //! the GIL here before changing that.
 
 use std::cell::{Cell, RefCell};
+use std::fmt;
+use std::mem::ManuallyDrop;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -206,6 +209,58 @@ pub fn core<T: Ungil>(f: impl FnOnce() -> T + Ungil) -> PyResult<T> {
 pub fn core_in_drop(f: impl FnOnce() + Ungil) {
     if let Err(error) = core(f) {
         Python::attach(|py| error.write_unraisable(py, None));
+    }
+}
+
+/// A handle of the core that keeps its document alive: a document, a container or an undo
+/// manager. Dropping the last one commits the pending edits, which can run callbacks.
+pub struct Handle<T: Send>(ManuallyDrop<T>);
+
+impl<T: Send> Handle<T> {
+    pub fn into_inner(self) -> T {
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this` is not used again, and its destructor does not run.
+        unsafe { ManuallyDrop::take(&mut this.0) }
+    }
+}
+
+impl<T: Send> From<T> for Handle<T> {
+    fn from(inner: T) -> Self {
+        Self(ManuallyDrop::new(inner))
+    }
+}
+
+impl<T: Send> Deref for Handle<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Send + Clone> Clone for Handle<T> {
+    fn clone(&self) -> Self {
+        T::clone(self).into()
+    }
+}
+
+impl<T: Send + Default> Default for Handle<T> {
+    fn default() -> Self {
+        T::default().into()
+    }
+}
+
+impl<T: Send + fmt::Debug> fmt::Debug for Handle<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        T::fmt(self, f)
+    }
+}
+
+impl<T: Send> Drop for Handle<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is not used again.
+        let inner = unsafe { ManuallyDrop::take(&mut self.0) };
+        core_in_drop(move || drop(inner));
     }
 }
 

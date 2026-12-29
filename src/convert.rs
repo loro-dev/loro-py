@@ -59,9 +59,16 @@ pub fn pyobject_to_container_id(
     Err(PyTypeError::new_err("Invalid ContainerID"))
 }
 
-/// Lists and maps can be nested this deep. Without a limit, a list that contains itself would
-/// use up the memory.
-const MAX_DEPTH: usize = 10_000;
+/// Lists and maps in a value from Python can be nested this deep, like Python's recursion limit.
+/// Without a limit, a list that contains itself would use up the memory.
+const MAX_DEPTH: usize = 1000;
+/// Other clients can write deeper values. Python 3.13 can run out of stack when it frees objects
+/// that are nested about 10000 deep on a thread with a small stack, which ends the process.
+const MAX_DEPTH_TO_PYTHON: usize = 5000;
+
+fn too_deep() -> PyErr {
+    PyRecursionError::new_err("LoroValue is nested too deeply or contains itself")
+}
 
 /// A list or a map whose items are being converted. The conversions keep these in a `Vec`
 /// instead of recursing: running out of stack would end the process, and a thread can have a
@@ -85,9 +92,7 @@ pub fn pyobject_to_loro_value(obj: &Bound<'_, PyAny>) -> PyResult<loro::LoroValu
             Some(value) => value,
             None => {
                 if open.len() == MAX_DEPTH {
-                    return Err(PyRecursionError::new_err(
-                        "LoroValue is nested too deeply or contains itself",
-                    ));
+                    return Err(too_deep());
                 }
                 let mut container = match next.cast::<PyList>() {
                     Ok(list) => Incoming::List(list.clone(), Vec::with_capacity(list.len())),
@@ -225,6 +230,10 @@ fn start<'a, 'py>(
     open: &mut Vec<Outgoing<'a, 'py>>,
     value: &'a loro::LoroValue,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let is_container = matches!(value, loro::LoroValue::List(_) | loro::LoroValue::Map(_));
+    if is_container && open.len() == MAX_DEPTH_TO_PYTHON {
+        return Err(too_deep());
+    }
     match value {
         loro::LoroValue::List(list) => {
             let ans = PyList::empty(py);
@@ -721,26 +730,26 @@ impl From<ValueOrContainer> for loro::ValueOrContainer {
 impl From<loro::Container> for Container {
     fn from(value: loro::Container) -> Self {
         match value {
-            loro::Container::List(c) => Container::List(LoroList(c)),
-            loro::Container::Map(c) => Container::Map(LoroMap(c)),
-            loro::Container::MovableList(c) => Container::MovableList(LoroMovableList(c)),
-            loro::Container::Text(c) => Container::Text(LoroText(c)),
-            loro::Container::Tree(c) => Container::Tree(LoroTree(c)),
-            loro::Container::Counter(c) => Container::Counter(LoroCounter(c)),
-            loro::Container::Unknown(c) => Container::Unknown(LoroUnknown(c)),
+            loro::Container::List(c) => Container::List(LoroList::from(c)),
+            loro::Container::Map(c) => Container::Map(LoroMap::from(c)),
+            loro::Container::MovableList(c) => Container::MovableList(LoroMovableList::from(c)),
+            loro::Container::Text(c) => Container::Text(LoroText::from(c)),
+            loro::Container::Tree(c) => Container::Tree(LoroTree::from(c)),
+            loro::Container::Counter(c) => Container::Counter(LoroCounter::from(c)),
+            loro::Container::Unknown(c) => Container::Unknown(LoroUnknown::from(c)),
         }
     }
 }
 impl From<Container> for loro::Container {
     fn from(value: Container) -> Self {
         match value {
-            Container::List(c) => loro::Container::List(c.0),
-            Container::Map(c) => loro::Container::Map(c.0),
-            Container::MovableList(c) => loro::Container::MovableList(c.0),
-            Container::Text(c) => loro::Container::Text(c.0),
-            Container::Tree(c) => loro::Container::Tree(c.0),
-            Container::Counter(c) => loro::Container::Counter(c.0),
-            Container::Unknown(c) => loro::Container::Unknown(c.0),
+            Container::List(c) => loro::Container::List(c.0.into_inner()),
+            Container::Map(c) => loro::Container::Map(c.0.into_inner()),
+            Container::MovableList(c) => loro::Container::MovableList(c.0.into_inner()),
+            Container::Text(c) => loro::Container::Text(c.0.into_inner()),
+            Container::Tree(c) => loro::Container::Tree(c.0.into_inner()),
+            Container::Counter(c) => loro::Container::Counter(c.0.into_inner()),
+            Container::Unknown(c) => loro::Container::Unknown(c.0.into_inner()),
         }
     }
 }

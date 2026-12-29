@@ -1,7 +1,9 @@
+import base64
 import signal
 import subprocess
 import sys
 import threading
+import zlib
 
 import pytest
 from loro import (
@@ -221,13 +223,6 @@ def test_on_push_metadata_reaches_on_pop():
     assert undo.undo()
 
 
-def nest(depth):
-    value = 1
-    for _ in range(depth):
-        value = [value]
-    return value
-
-
 def test_a_value_that_contains_itself_is_an_error():
     # In a subprocess: it used to crash.
     script = """
@@ -242,16 +237,16 @@ def check():
     m = LoroDoc().get_map("m")
     a = []; a.append(a)
     d = {}; d["k"] = [d]
-    for value in (a, d, nest(100000)):
+    for value in (a, d, nest(1001)):
         try:
             m.insert("k", value)
         except RecursionError:
             pass
         else:
             raise SystemExit("no error")
-    m.insert("k", nest(5000))
+    m.insert("k", nest(1000))
     value = m.get("k").value
-    for i in reversed(range(5000)):
+    for i in reversed(range(1000)):
         value = value[0] if i % 2 else value["k"]
     assert value == 1
     print("ok", flush=True)
@@ -263,6 +258,54 @@ t = threading.Thread(target=check); t.start(); t.join()
         [sys.executable, "-c", script], stdout=subprocess.PIPE, timeout=60
     )
     assert result.stdout.split() == [b"ok", b"ok"]
+
+
+# Updates that set the key "k" of the map "m" to a list nested this deep, written by a client
+# without a limit.
+DEEP_UPDATES = {
+    5000: "eNrtysEJAkEQBMDpddWHIH41n/teIqccGIp5mZOL3MMUhJoa6GaY+/pc62du12mq/p4rlVyS7byV/YjUIX1k61nyqHN6S3331Mbbaz4GAAAAAAAAAAAA/t8uH0pwofI=",
+    5001: "eNrtysEJAkEQBMDpddWHIEZ2WfjyjgOz8O/TnEzJRe5hDFJTA90MM6/3tX7mMb+u1d9TpZJLsp23sh+ROqSPbD23LHVOb6nvntp4e07HAAAAAAAAAAAAwD/Y5QNGJaM3",
+}
+
+
+@pytest.mark.parametrize("depth", DEEP_UPDATES)
+def test_a_deep_value_of_another_client(depth):
+    doc = LoroDoc()
+    doc.import_(zlib.decompress(base64.b64decode(DEEP_UPDATES[depth])))
+    m = doc.get_map("m")
+    if depth == 5000:
+        assert len(m.get("k").value) == 1
+    else:
+        with pytest.raises(RecursionError):
+            m.get("k").value
+    # This has one level more.
+    with pytest.raises(RecursionError):
+        m.get_value()
+
+
+@pytest.mark.parametrize("last", ["doc", "container", "undo"])
+def test_an_exception_while_the_last_handle_is_dropped(last, monkeypatch):
+    printed = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda e: printed.append(e.exc_type))
+
+    def fail(_):
+        raise ValueError("from the dropped document")
+
+    def drop_another_document(_):
+        doc = LoroDoc()
+        doc.subscribe_root(fail).detach()
+        handles = {"doc": doc, "container": doc.get_text("t"), "undo": UndoManager(doc)}
+        handles["container"].insert(0, "a")
+        handle = handles[last]
+        del doc, handles
+        del handle
+
+    doc = LoroDoc()
+    sub = doc.subscribe_root(drop_another_document)
+    doc.get_text("t").insert(0, "a")
+    doc.commit()  # Does not raise: the exception is not from a callback of this document.
+    assert printed == [ValueError]
+    sub.unsubscribe()
 
 
 def test_the_exception_goes_to_the_thread_that_ran_the_callback():

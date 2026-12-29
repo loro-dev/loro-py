@@ -1,6 +1,6 @@
 use pyo3::prelude::*;
 
-use crate::gil::{core, quick, Callback};
+use crate::gil::{core, quick, Callback, Handle};
 use crate::{
     container::Cursor,
     doc::{AbsolutePosition, CounterSpan, LoroDoc},
@@ -18,7 +18,7 @@ pub fn register_class(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 #[pyclass(frozen)]
-pub struct UndoManager(loro::InnerUndoManager);
+pub struct UndoManager(Handle<loro::InnerUndoManager>);
 
 #[pymethods]
 impl UndoManager {
@@ -30,7 +30,7 @@ impl UndoManager {
         core(|| {
             let undo = loro::InnerUndoManager::new(doc.doc.inner());
             undo.set_max_undo_steps(100);
-            Self(undo)
+            Self(undo.into())
         })
     }
 

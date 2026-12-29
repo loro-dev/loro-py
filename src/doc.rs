@@ -4,16 +4,9 @@ use pyo3::{
     prelude::*,
     types::{PyBytes, PyType},
 };
-use std::{
-    borrow::Cow,
-    collections::HashSet,
-    fmt::Display,
-    mem::ManuallyDrop,
-    ops::{ControlFlow, Deref},
-    sync::Arc,
-};
+use std::{borrow::Cow, collections::HashSet, fmt::Display, ops::ControlFlow, sync::Arc};
 
-use crate::gil::{core, core_in_drop, quick, Callback};
+use crate::gil::{core, quick, Callback, Handle};
 use crate::{
     container::{
         Container, Cursor, LoroCounter, LoroList, LoroMap, LoroMovableList, LoroText, LoroTree,
@@ -54,32 +47,7 @@ pub fn register_class(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// of the bytes exported by Loro in a manner suitable for their specific environment.
 #[pyclass(frozen)]
 pub struct LoroDoc {
-    pub(crate) doc: DocHandle,
-}
-
-/// Dropping the last handle commits the pending edits, which can run callbacks.
-pub(crate) struct DocHandle(ManuallyDrop<LoroDocInner>);
-
-impl From<LoroDocInner> for DocHandle {
-    fn from(doc: LoroDocInner) -> Self {
-        Self(ManuallyDrop::new(doc))
-    }
-}
-
-impl Deref for DocHandle {
-    type Target = LoroDocInner;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl Drop for DocHandle {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is not used again.
-        let doc = unsafe { ManuallyDrop::take(&mut self.0) };
-        core_in_drop(move || drop(doc));
-    }
+    pub(crate) doc: Handle<LoroDocInner>,
 }
 
 impl Default for LoroDoc {
@@ -352,7 +320,7 @@ impl LoroDoc {
     #[inline]
     pub fn get_movable_list(&self, obj: &Bound<'_, PyAny>) -> PyResult<LoroMovableList> {
         let container_id = pyobject_to_container_id(obj, ContainerType::MovableList {})?;
-        Ok(LoroMovableList(quick(|| {
+        Ok(LoroMovableList::from(quick(|| {
             self.doc.get_movable_list(container_id)
         })))
     }
@@ -366,7 +334,7 @@ impl LoroDoc {
         obj: &Bound<'_, PyAny>,
     ) -> PyResult<Option<LoroMovableList>> {
         let container_id = pyobject_to_container_id(obj, ContainerType::MovableList {})?;
-        Ok(quick(|| self.doc.try_get_movable_list(container_id)).map(LoroMovableList))
+        Ok(quick(|| self.doc.try_get_movable_list(container_id)).map(LoroMovableList::from))
     }
 
     /// Get a [LoroList] by container id.
@@ -375,7 +343,7 @@ impl LoroDoc {
     #[inline]
     pub fn get_list(&self, obj: &Bound<'_, PyAny>) -> PyResult<LoroList> {
         let container_id = pyobject_to_container_id(obj, ContainerType::List {})?;
-        Ok(LoroList(quick(|| self.doc.get_list(container_id))))
+        Ok(LoroList::from(quick(|| self.doc.get_list(container_id))))
     }
 
     /// Try to get a [LoroList] by container id.
@@ -384,7 +352,7 @@ impl LoroDoc {
     #[inline]
     pub fn try_get_list(&self, obj: &Bound<'_, PyAny>) -> PyResult<Option<LoroList>> {
         let container_id = pyobject_to_container_id(obj, ContainerType::List {})?;
-        Ok(quick(|| self.doc.try_get_list(container_id)).map(LoroList))
+        Ok(quick(|| self.doc.try_get_list(container_id)).map(LoroList::from))
     }
 
     /// Get a [LoroMap] by container id.
@@ -393,7 +361,7 @@ impl LoroDoc {
     #[inline]
     pub fn get_map(&self, obj: &Bound<'_, PyAny>) -> PyResult<LoroMap> {
         let container_id = pyobject_to_container_id(obj, ContainerType::Map {})?;
-        Ok(LoroMap(quick(|| self.doc.get_map(container_id))))
+        Ok(LoroMap::from(quick(|| self.doc.get_map(container_id))))
     }
 
     /// Try to get a [LoroMap] by container id.
@@ -402,7 +370,7 @@ impl LoroDoc {
     #[inline]
     pub fn try_get_map(&self, obj: &Bound<'_, PyAny>) -> PyResult<Option<LoroMap>> {
         let container_id = pyobject_to_container_id(obj, ContainerType::Map {})?;
-        Ok(quick(|| self.doc.try_get_map(container_id)).map(LoroMap))
+        Ok(quick(|| self.doc.try_get_map(container_id)).map(LoroMap::from))
     }
 
     /// Get a [LoroText] by container id.
@@ -411,7 +379,7 @@ impl LoroDoc {
     #[inline]
     pub fn get_text(&self, obj: &Bound<'_, PyAny>) -> PyResult<LoroText> {
         let container_id = pyobject_to_container_id(obj, ContainerType::Text {})?;
-        Ok(LoroText(quick(|| self.doc.get_text(container_id))))
+        Ok(LoroText::from(quick(|| self.doc.get_text(container_id))))
     }
 
     /// Try to get a [LoroText] by container id.
@@ -420,7 +388,7 @@ impl LoroDoc {
     #[inline]
     pub fn try_get_text(&self, obj: &Bound<'_, PyAny>) -> PyResult<Option<LoroText>> {
         let container_id = pyobject_to_container_id(obj, ContainerType::Text {})?;
-        Ok(quick(|| self.doc.try_get_text(container_id)).map(LoroText))
+        Ok(quick(|| self.doc.try_get_text(container_id)).map(LoroText::from))
     }
 
     /// Get a [LoroTree] by container id.
@@ -429,7 +397,7 @@ impl LoroDoc {
     #[inline]
     pub fn get_tree(&self, obj: &Bound<'_, PyAny>) -> PyResult<LoroTree> {
         let container_id = pyobject_to_container_id(obj, ContainerType::Tree {})?;
-        Ok(LoroTree(quick(|| self.doc.get_tree(container_id))))
+        Ok(LoroTree::from(quick(|| self.doc.get_tree(container_id))))
     }
 
     /// Try to get a [LoroTree] by container id.
@@ -438,7 +406,7 @@ impl LoroDoc {
     #[inline]
     pub fn try_get_tree(&self, obj: &Bound<'_, PyAny>) -> PyResult<Option<LoroTree>> {
         let container_id = pyobject_to_container_id(obj, ContainerType::Tree {})?;
-        Ok(quick(|| self.doc.try_get_tree(container_id)).map(LoroTree))
+        Ok(quick(|| self.doc.try_get_tree(container_id)).map(LoroTree::from))
     }
 
     /// Get a [LoroCounter] by container id.
@@ -447,7 +415,9 @@ impl LoroDoc {
     #[inline]
     pub fn get_counter(&self, obj: &Bound<'_, PyAny>) -> PyResult<LoroCounter> {
         let container_id = pyobject_to_container_id(obj, ContainerType::Counter {})?;
-        Ok(LoroCounter(quick(|| self.doc.get_counter(container_id))))
+        Ok(LoroCounter::from(quick(|| {
+            self.doc.get_counter(container_id)
+        })))
     }
 
     /// Try to get a [LoroCounter] by container id.
@@ -456,7 +426,7 @@ impl LoroDoc {
     #[inline]
     pub fn try_get_counter(&self, obj: &Bound<'_, PyAny>) -> PyResult<Option<LoroCounter>> {
         let container_id = pyobject_to_container_id(obj, ContainerType::Counter {})?;
-        Ok(quick(|| self.doc.try_get_counter(container_id)).map(LoroCounter))
+        Ok(quick(|| self.doc.try_get_counter(container_id)).map(LoroCounter::from))
     }
 
     /// Commit the cumulative auto commit transaction.
@@ -931,7 +901,7 @@ impl LoroDoc {
     #[inline]
     #[getter]
     pub fn has_history_cache(&self) -> PyResult<bool> {
-        Ok(core(|| self.doc.has_history_cache())?)
+        core(|| self.doc.has_history_cache())
     }
 
     /// Free the history cache that is used for making checkout faster.
@@ -1092,7 +1062,7 @@ impl LoroDoc {
 
     /// Check if the doc contains the full history.
     pub fn is_shallow(&self) -> PyResult<bool> {
-        Ok(core(|| self.doc.is_shallow())?)
+        core(|| self.doc.is_shallow())
     }
 
     /// Gets container IDs modified in the given ID range.

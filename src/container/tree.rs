@@ -3,7 +3,7 @@ use std::sync::Arc;
 use loro::{ContainerTrait, LoroTree as LoroTreeInner};
 use pyo3::prelude::*;
 
-use crate::gil::{core, quick, Callback};
+use crate::gil::{core, quick, Callback, Handle};
 use crate::{
     convert::tree_parent_id_to_option_tree_id,
     doc::LoroDoc,
@@ -22,7 +22,7 @@ pub fn register_class(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[pyclass(frozen, from_py_object)]
 #[derive(Debug, Clone, Default)]
-pub struct LoroTree(pub LoroTreeInner);
+pub struct LoroTree(pub Handle<LoroTreeInner>);
 
 #[pymethods]
 impl LoroTree {
@@ -228,7 +228,7 @@ impl LoroTree {
     /// root_meta.insert("color", "red");
     /// ```
     pub fn get_meta(&self, target: TreeID) -> PyLoroResult<LoroMap> {
-        let ans = quick(|| self.0.get_meta(target.into())).map(LoroMap)?;
+        let ans = quick(|| self.0.get_meta(target.into())).map(LoroMap::from)?;
         Ok(ans)
     }
 

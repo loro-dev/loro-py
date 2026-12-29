@@ -3,7 +3,7 @@ use std::sync::Arc;
 use loro::{ContainerTrait, LoroMap as LoroMapInner, PeerID};
 use pyo3::{exceptions::PyKeyError, prelude::*, PyErr};
 
-use crate::gil::{core, quick, Callback};
+use crate::gil::{core, quick, Callback, Handle};
 use crate::{
     doc::LoroDoc,
     err::PyLoroResult,
@@ -20,7 +20,7 @@ pub fn register_class(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[pyclass(frozen, mapping, from_py_object)]
 #[derive(Debug, Clone, Default)]
-pub struct LoroMap(pub LoroMapInner);
+pub struct LoroMap(pub Handle<LoroMapInner>);
 
 #[pymethods]
 impl LoroMap {
@@ -158,29 +158,31 @@ impl LoroMap {
     }
 
     pub fn ensure_mergeable_list(&self, key: &str) -> PyLoroResult<LoroList> {
-        Ok(LoroList(quick(|| self.0.ensure_mergeable_list(key))?))
+        Ok(LoroList::from(quick(|| self.0.ensure_mergeable_list(key))?))
     }
 
     pub fn ensure_mergeable_map(&self, key: &str) -> PyLoroResult<LoroMap> {
-        Ok(LoroMap(quick(|| self.0.ensure_mergeable_map(key))?))
+        Ok(LoroMap::from(quick(|| self.0.ensure_mergeable_map(key))?))
     }
 
     pub fn ensure_mergeable_tree(&self, key: &str) -> PyLoroResult<LoroTree> {
-        Ok(LoroTree(quick(|| self.0.ensure_mergeable_tree(key))?))
+        Ok(LoroTree::from(quick(|| self.0.ensure_mergeable_tree(key))?))
     }
 
     pub fn ensure_mergeable_movable_list(&self, key: &str) -> PyLoroResult<LoroMovableList> {
-        Ok(LoroMovableList(quick(|| {
+        Ok(LoroMovableList::from(quick(|| {
             self.0.ensure_mergeable_movable_list(key)
         })?))
     }
 
     pub fn ensure_mergeable_text(&self, key: &str) -> PyLoroResult<LoroText> {
-        Ok(LoroText(quick(|| self.0.ensure_mergeable_text(key))?))
+        Ok(LoroText::from(quick(|| self.0.ensure_mergeable_text(key))?))
     }
 
     pub fn ensure_mergeable_counter(&self, key: &str) -> PyLoroResult<LoroCounter> {
-        Ok(LoroCounter(quick(|| self.0.ensure_mergeable_counter(key))?))
+        Ok(LoroCounter::from(quick(|| {
+            self.0.ensure_mergeable_counter(key)
+        })?))
     }
 
     /// Delete all key-value pairs in the map.

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::gil::{core, quick, Callback};
+use crate::gil::{core, quick, Callback, Handle};
 use crate::{
     container::utils::{py_any_to_loro_values, slice_indices_positions, SliceOrInt},
     doc::LoroDoc,
@@ -19,7 +19,7 @@ use super::{Container, Cursor, Side};
 
 #[pyclass(frozen, sequence, from_py_object)]
 #[derive(Debug, Clone, Default)]
-pub struct LoroMovableList(pub LoroMovableListInner);
+pub struct LoroMovableList(pub Handle<LoroMovableListInner>);
 
 #[pymethods]
 impl LoroMovableList {
