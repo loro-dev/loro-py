@@ -80,10 +80,12 @@ maturin develop
 - `Awareness` can be used by several threads. Small value objects such as `VersionRange` still
   raise `RuntimeError` if one thread changes them while another one uses them.
 - Storing a dict that another thread changes meanwhile no longer raises a `PanicException`.
-- `VersionRange.from_map()` raises `TypeError` for wrong keys or values instead of a
-  `PanicException`.
-- Values of other clients can be read up to 1200 levels deep instead of 2000. Python 3.14t can
-  crash when it frees deeper ones on a thread with a small stack.
+- `VersionRange.from_map()` raises a regular exception, such as `TypeError`, for wrong keys or
+  values instead of a `PanicException`.
+- Values can be read up to 1200 levels deep instead of 2000, or `RecursionError` is raised.
+  Nested containers count too: `get_deep_value()` reads trees up to about 600 levels deep, as each
+  level counts twice. Python 3.14t can crash when it frees deeper values on a thread with a small
+  stack.
 
 ## 1.21.4
 
