@@ -7,8 +7,12 @@ use pyo3::{
     BoundObject,
 };
 
-use crate::container::utils::{py_any_to_loro_values, slice_indices_positions, SliceOrInt};
-use crate::gil::{core, quick, Callback};
+use crate::container::utils::{
+    plain_slice, py_any_to_loro_values, read_slice, replace_items, slice_indices_positions,
+    Replace, SliceOrInt,
+};
+use crate::convert::{is_too_deep_for_python, too_deep};
+use crate::gil::{core, quick, Callback, Handle};
 use crate::{
     doc::LoroDoc,
     err::{PyLoroError, PyLoroResult},
@@ -20,7 +24,7 @@ use super::{Container, Cursor, Side};
 
 #[pyclass(frozen, sequence, from_py_object)]
 #[derive(Debug, Clone, Default)]
-pub struct LoroList(pub LoroListInner);
+pub struct LoroList(pub Handle<LoroListInner>);
 
 #[pymethods]
 impl LoroList {
@@ -85,6 +89,13 @@ impl LoroList {
     /// Pop the last element of the list.
     #[inline]
     pub fn pop(&self) -> PyLoroResult<Option<LoroValue>> {
+        // An error after the element is deleted would lose it.
+        let last = quick(|| self.0.len().checked_sub(1).and_then(|i| self.0.get(i)));
+        if let Some(loro::ValueOrContainer::Value(last)) = last {
+            if is_too_deep_for_python(&last) {
+                return Err(too_deep().into());
+            }
+        }
         let ans = quick(|| self.0.pop())?.map(LoroValue::from);
         Ok(ans)
     }
@@ -104,13 +115,18 @@ impl LoroList {
     }
 
     /// Iterate over the elements of the list.
-    pub fn for_each(&self, f: Py<PyAny>) {
+    pub fn for_each(&self, f: Py<PyAny>) -> PyResult<()> {
         let f = Callback::new(f);
+        let mut is_ok = true;
         core(|| {
             self.0.for_each(&mut |v| {
-                f.call(|| (ValueOrContainer::from(v),), |_| Ok(())).unwrap();
+                // Stop calling it once it raises.
+                is_ok = is_ok
+                    && f.call(|| (ValueOrContainer::from(v),), |_| Ok(()))
+                        .is_some();
             })
-        })
+        })?;
+        Ok(())
     }
 
     pub fn __getitem__<'py>(
@@ -120,18 +136,7 @@ impl LoroList {
     ) -> PyResult<Bound<'py, PyAny>> {
         match index {
             SliceOrInt::Slice(slice) => {
-                let indices = slice.indices(quick(|| self.0.len()) as isize)?;
-                let mut i = indices.start;
-                let mut list: Vec<ValueOrContainer> = Vec::with_capacity(indices.slicelength);
-
-                for _ in 0..indices.slicelength {
-                    list.push(
-                        quick(|| self.0.get(i as usize))
-                            .ok_or(PyIndexError::new_err("index out of range"))?
-                            .into(),
-                    );
-                    i += indices.step;
-                }
+                let list = read_slice(&slice, &*self.0)?;
                 list.into_pyobject(py)
             }
             SliceOrInt::Int(idx) => {
@@ -151,26 +156,27 @@ impl LoroList {
         match index {
             SliceOrInt::Int(idx) => {
                 let extracted: LoroValue = value.extract().map_err(PyLoroError::from)?;
-                quick(|| self.0.delete(idx, 1)).map_err(PyLoroError::from)?;
-                quick(|| self.0.insert(idx, extracted.0)).map_err(PyLoroError::from)?;
-                Ok(())
+                let edit = Replace {
+                    pos: idx,
+                    delete: 1,
+                    insert: vec![extracted.0],
+                };
+                replace_items(value.py(), &*self.0, vec![edit])
             }
             SliceOrInt::Slice(slice) => {
+                let slice = plain_slice(&slice).map_err(PyLoroError::from)?;
                 let len = self.__len__() as isize;
                 let indices = slice.indices(len).map_err(PyLoroError::from)?;
 
                 let values = py_any_to_loro_values(&value).map_err(PyLoroError::from)?;
 
                 if indices.step == 1 {
-                    quick(|| self.0.delete(indices.start as usize, indices.slicelength))
-                        .map_err(PyLoroError::from)?;
-
-                    let mut pos = indices.start as usize;
-                    for v in values {
-                        quick(|| self.0.insert(pos, v)).map_err(PyLoroError::from)?;
-                        pos += 1;
-                    }
-                    Ok(())
+                    let edit = Replace {
+                        pos: indices.start as usize,
+                        delete: indices.slicelength,
+                        insert: values,
+                    };
+                    replace_items(value.py(), &*self.0, vec![edit])
                 } else {
                     if values.len() != indices.slicelength {
                         return Err(PyValueError::new_err(format!(
@@ -181,12 +187,15 @@ impl LoroList {
                         .into());
                     }
 
-                    let positions = slice_indices_positions(&indices);
-                    for (pos, v) in positions.into_iter().zip(values.into_iter()) {
-                        quick(|| self.0.delete(pos, 1)).map_err(PyLoroError::from)?;
-                        quick(|| self.0.insert(pos, v)).map_err(PyLoroError::from)?;
-                    }
-                    Ok(())
+                    let positions = slice_indices_positions(&indices).into_iter();
+                    let edits = positions.zip(values).map(|(pos, v)| Replace {
+                        pos,
+                        delete: 1,
+                        insert: vec![v],
+                    });
+                    let mut edits: Vec<_> = edits.collect();
+                    edits.sort_unstable_by_key(|edit| edit.pos);
+                    replace_items(value.py(), &*self.0, edits)
                 }
             }
         }
@@ -196,6 +205,7 @@ impl LoroList {
         match index {
             SliceOrInt::Int(idx) => self.delete(idx, 1),
             SliceOrInt::Slice(slice) => {
+                let slice = plain_slice(&slice).map_err(PyLoroError::from)?;
                 let len = self.__len__() as isize;
                 let indices = slice.indices(len).map_err(PyLoroError::from)?;
 
@@ -208,10 +218,12 @@ impl LoroList {
                 } else {
                     let mut positions = slice_indices_positions(&indices);
                     positions.sort_unstable();
-                    for pos in positions.into_iter().rev() {
-                        self.delete(pos, 1)?;
-                    }
-                    Ok(())
+                    let edits = positions.into_iter().map(|pos| Replace {
+                        pos,
+                        delete: 1,
+                        insert: vec![],
+                    });
+                    replace_items(slice.py(), &*self.0, edits.collect())
                 }
             }
         }
@@ -326,8 +338,8 @@ impl LoroList {
         quick(|| self.0.get_id_at(pos)).map(ID::from)
     }
 
-    pub fn doc(&self) -> Option<LoroDoc> {
-        core(|| self.0.doc()).map(|doc| doc.into())
+    pub fn doc(&self) -> PyResult<Option<LoroDoc>> {
+        Ok(core(|| self.0.doc())?.map(|doc| doc.into()))
     }
 
     /// Subscribe the events of a container.
@@ -341,13 +353,13 @@ impl LoroList {
     /// - `doc.export(mode)` is called.
     /// - `doc.import(data)` is called.
     /// - `doc.checkout(version)` is called.
-    pub fn subscribe(&self, callback: Py<PyAny>) -> Option<Subscription> {
+    pub fn subscribe(&self, callback: Py<PyAny>) -> PyResult<Option<Subscription>> {
         let callback = Callback::new(callback);
         let subscription = core(|| {
             self.0.subscribe(Arc::new(move |e| {
-                callback.call(|| (DiffEvent::from(e),), |_| Ok(())).unwrap();
+                callback.call(|| (DiffEvent::from(e),), |_| Ok(()));
             }))
-        });
-        subscription.map(|s| s.into())
+        })?;
+        Ok(subscription.map(|s| s.into()))
     }
 }

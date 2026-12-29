@@ -107,24 +107,27 @@ impl EphemeralStore {
     }
 
     pub fn apply(&self, data: &[u8]) -> PyLoroResult<()> {
-        core(|| self.0.apply(data)).map_err(LoroError::DecodeError)?;
+        core(|| self.0.apply(data))?.map_err(LoroError::DecodeError)?;
         Ok(())
     }
 
-    pub fn set(&self, key: &str, value: LoroValue) {
-        core(|| self.0.set(key, value));
+    pub fn set(&self, key: &str, value: LoroValue) -> PyResult<()> {
+        core(|| self.0.set(key, value))?;
+        Ok(())
     }
 
-    pub fn delete(&self, key: &str) {
-        core(|| self.0.delete(key));
+    pub fn delete(&self, key: &str) -> PyResult<()> {
+        core(|| self.0.delete(key))?;
+        Ok(())
     }
 
     pub fn get(&self, key: &str) -> Option<LoroValue> {
         quick(|| self.0.get(key)).map(|x| x.into())
     }
 
-    pub fn remove_outdated(&self) {
-        core(|| self.0.remove_outdated());
+    pub fn remove_outdated(&self) -> PyResult<()> {
+        core(|| self.0.remove_outdated())?;
+        Ok(())
     }
 
     pub fn get_all_states(&self) -> HashMap<String, LoroValue> {
@@ -148,19 +151,19 @@ impl EphemeralStore {
         quick(|| self.0.has_entries())
     }
 
-    pub fn subscribe_local_updates(&self, callback: Py<PyAny>) -> Subscription {
+    pub fn subscribe_local_updates(&self, callback: Py<PyAny>) -> PyResult<Subscription> {
         let callback = Callback::new(callback);
         let subscription = core(|| {
             self.0.subscribe_local_updates(Box::new(move |updates| {
                 callback
                     .call(|| (updates,), |b| b.extract::<bool>())
-                    .unwrap()
+                    .unwrap_or(true)
             }))
-        });
-        subscription.into()
+        })?;
+        Ok(subscription.into())
     }
 
-    pub fn subscribe(&self, callback: Py<PyAny>) -> Subscription {
+    pub fn subscribe(&self, callback: Py<PyAny>) -> PyResult<Subscription> {
         let callback = Callback::new(callback);
         let subscription = core(|| {
             self.0.subscribe(Box::new(move |updates| {
@@ -176,10 +179,12 @@ impl EphemeralStore {
                         removed: updates.removed.to_vec(),
                     },)
                 };
-                callback.call(event, |b| b.extract::<bool>()).unwrap()
+                callback
+                    .call(event, |b| b.extract::<bool>())
+                    .unwrap_or(true)
             }))
-        });
-        subscription.into()
+        })?;
+        Ok(subscription.into())
     }
 }
 

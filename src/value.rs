@@ -1,7 +1,8 @@
 use loro::{Counter, PeerID};
 use pyo3::prelude::*;
-use std::fmt::Display;
+use std::fmt::{self, Display};
 
+use crate::convert::is_too_deep_to_print;
 use crate::{
     container::Container,
     convert::{loro_value_to_pyobject, pyobject_to_loro_value},
@@ -173,8 +174,17 @@ impl ValueOrContainer {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LoroValue(pub(crate) loro::LoroValue);
+
+impl fmt::Debug for LoroValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if is_too_deep_to_print(&self.0) {
+            return write!(f, "LoroValue(..)");
+        }
+        f.debug_tuple("LoroValue").field(&self.0).finish()
+    }
+}
 
 impl<'a, 'py> FromPyObject<'a, 'py> for LoroValue {
     type Error = PyErr;

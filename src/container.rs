@@ -37,3 +37,15 @@ pub fn register_class(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LoroUnknown>()?;
     Ok(())
 }
+
+macro_rules! impl_from_inner {
+    ($($name:ident)*) => {$(
+        impl From<loro::$name> for $name {
+            fn from(inner: loro::$name) -> Self {
+                Self(inner.into())
+            }
+        }
+    )*};
+}
+
+impl_from_inner!(LoroCounter LoroList LoroMap LoroMovableList LoroText LoroTree LoroUnknown);

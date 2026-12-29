@@ -2,10 +2,10 @@ use std::{borrow::Cow, collections::HashMap, sync::Mutex};
 
 use loro::FractionalIndex;
 use pyo3::{
-    exceptions::PyTypeError,
+    exceptions::{PyRecursionError, PyTypeError},
     prelude::*,
     types::{PyBool, PyBytes, PyDict, PyList, PyMapping, PyString},
-    BoundObject, PyResult,
+    PyResult,
 };
 use rustc_hash::FxHashMap;
 
@@ -59,101 +59,269 @@ pub fn pyobject_to_container_id(
     Err(PyTypeError::new_err("Invalid ContainerID"))
 }
 
+/// Lists and maps in a value from Python can be nested this deep, like Python's recursion limit.
+/// Without a limit, a list that contains itself would use up the memory.
+const MAX_DEPTH: usize = 1000;
+/// Other clients can write deeper values. Python 3.13 recurses when it frees nested objects: on
+/// a thread with a 512 KB stack (the default on macOS), a dict 4800 levels deep ended the process.
+const MAX_DEPTH_TO_PYTHON: usize = 2000;
+
+pub fn too_deep() -> PyErr {
+    PyRecursionError::new_err("LoroValue is nested too deeply or contains itself")
+}
+
+fn is_nested_deeper_than(value: &loro::LoroValue, limit: usize) -> bool {
+    let mut open = vec![(value, 0)];
+    while let Some((value, depth)) = open.pop() {
+        match value {
+            loro::LoroValue::List(_) | loro::LoroValue::Map(_) if depth == limit => return true,
+            loro::LoroValue::List(list) => open.extend(list.iter().map(|v| (v, depth + 1))),
+            loro::LoroValue::Map(map) => open.extend(map.values().map(|v| (v, depth + 1))),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether [`loro_value_to_pyobject`] rejects the value.
+pub fn is_too_deep_for_python(value: &loro::LoroValue) -> bool {
+    is_nested_deeper_than(value, MAX_DEPTH_TO_PYTHON)
+}
+
+/// Whether to print a placeholder for the value: `Debug` recurses, so a deeper value can use up
+/// the stack.
+pub fn is_too_deep_to_print(value: &loro::LoroValue) -> bool {
+    is_nested_deeper_than(value, 100)
+}
+
+/// A list or a map whose items are being converted. The conversions keep these in a `Vec`
+/// instead of recursing: running out of stack would end the process, and a thread can have a
+/// stack of only 512 KB.
+enum Incoming<'py> {
+    /// Its converted items tell which one is next.
+    List(Bound<'py, PyList>, Vec<loro::LoroValue>),
+    Map(
+        Entries<'py>,
+        /// The key of the item that is being converted.
+        String,
+        FxHashMap<String, loro::LoroValue>,
+    ),
+}
+
 pub fn pyobject_to_loro_value(obj: &Bound<'_, PyAny>) -> PyResult<loro::LoroValue> {
+    let mut open: Vec<Incoming<'_>> = Vec::new();
+    let mut next = obj.clone();
+    loop {
+        let mut value = match scalar_to_loro_value(&next)? {
+            Some(value) => value,
+            None => {
+                if open.len() == MAX_DEPTH {
+                    return Err(too_deep());
+                }
+                let mut container = match next.cast::<PyList>() {
+                    Ok(list) => Incoming::List(list.clone(), Vec::with_capacity(list.len())),
+                    Err(_) => {
+                        Incoming::Map(Entries::new(&next)?, String::new(), FxHashMap::default())
+                    }
+                };
+                match container.next_item()? {
+                    Some(item) => {
+                        open.push(container);
+                        next = item;
+                        continue;
+                    }
+                    None => container.finish(),
+                }
+            }
+        };
+        // Add it to its container, which may be complete then.
+        next = loop {
+            let Some(container) = open.last_mut() else {
+                return Ok(value);
+            };
+            container.add(value);
+            if let Some(item) = container.next_item()? {
+                break item;
+            }
+            value = open.pop().expect("it has a last item").finish();
+        };
+    }
+}
+
+impl<'py> Incoming<'py> {
+    fn next_item(&mut self) -> PyResult<Option<Bound<'py, PyAny>>> {
+        match self {
+            Self::List(list, values) => Ok(list.get_item(values.len()).ok()),
+            Self::Map(entries, current, _) => {
+                let Some((key, value)) = entries.next()? else {
+                    return Ok(None);
+                };
+                *current =
+                    match key.cast::<PyString>() {
+                        Ok(key) => key.to_string(),
+                        Err(_) => return Err(PyTypeError::new_err(
+                            "only dict with string keys is supported for converting to LoroValue",
+                        )),
+                    };
+                Ok(Some(value))
+            }
+        }
+    }
+
+    fn add(&mut self, value: loro::LoroValue) {
+        match self {
+            Self::List(_, values) => values.push(value),
+            Self::Map(_, key, map) => {
+                map.insert(std::mem::take(key), value);
+            }
+        }
+    }
+
+    fn finish(self) -> loro::LoroValue {
+        match self {
+            Self::List(_, values) => loro::LoroValue::List(loro::LoroListValue::from(values)),
+            Self::Map(_, _, map) => loro::LoroValue::Map(loro::LoroMapValue::from(map)),
+        }
+    }
+}
+
+/// `None` for a list or a mapping.
+fn scalar_to_loro_value(obj: &Bound<'_, PyAny>) -> PyResult<Option<loro::LoroValue>> {
     if obj.is_none() {
-        return Ok(loro::LoroValue::Null);
+        return Ok(Some(loro::LoroValue::Null));
     }
 
     if let Ok(value) = obj.extract::<bool>() {
-        return Ok(loro::LoroValue::Bool(value));
+        return Ok(Some(loro::LoroValue::Bool(value)));
     }
     if let Ok(value) = obj.extract::<i64>() {
-        return Ok(loro::LoroValue::I64(value));
+        return Ok(Some(loro::LoroValue::I64(value)));
     }
     if let Ok(value) = obj.extract::<f64>() {
-        return Ok(loro::LoroValue::Double(value));
+        return Ok(Some(loro::LoroValue::Double(value)));
     }
     if let Ok(value) = obj.cast::<PyBytes>() {
-        return Ok(loro::LoroValue::Binary(loro::LoroBinaryValue::from(
+        return Ok(Some(loro::LoroValue::Binary(loro::LoroBinaryValue::from(
             value.as_bytes().to_vec(),
-        )));
+        ))));
     }
     if let Ok(value) = obj.cast::<PyString>() {
-        return Ok(loro::LoroValue::String(loro::LoroStringValue::from(
+        return Ok(Some(loro::LoroValue::String(loro::LoroStringValue::from(
             value.to_string(),
-        )));
+        ))));
     }
-    if let Ok(value) = obj.cast::<PyList>() {
-        let mut list = Vec::with_capacity(value.len());
-        for item in value.iter() {
-            list.push(pyobject_to_loro_value(&item)?);
-        }
-        return Ok(loro::LoroValue::List(loro::LoroListValue::from(list)));
-    }
-    if let Ok(value) = obj.cast::<PyDict>() {
-        let mut map = FxHashMap::default();
-        for (key, value) in value.iter() {
-            if key.cast::<PyString>().is_ok() {
-                map.insert(key.to_string(), pyobject_to_loro_value(&value)?);
-            } else {
-                return Err(PyTypeError::new_err(
-                    "only dict with string keys is supported for converting to LoroValue",
-                ));
-            }
-        }
-        return Ok(loro::LoroValue::Map(loro::LoroMapValue::from(map)));
-    }
-    if let Ok(value) = obj.cast::<PyMapping>() {
-        let mut map = FxHashMap::default();
-        for key in value.keys()? {
-            if key.cast::<PyString>().is_ok() {
-                map.insert(
-                    key.to_string(),
-                    pyobject_to_loro_value(&value.get_item(key).unwrap())?,
-                );
-            } else {
-                return Err(PyTypeError::new_err(
-                    "only dict with string keys is supported for converting to LoroValue",
-                ));
-            }
-        }
-        return Ok(loro::LoroValue::Map(loro::LoroMapValue::from(map)));
+    if obj.is_instance_of::<PyList>()
+        || obj.is_instance_of::<PyDict>()
+        || obj.cast::<PyMapping>().is_ok()
+    {
+        return Ok(None);
     }
     if let Ok(value) = obj.cast::<ContainerID>() {
-        return Ok(loro::LoroValue::Container(value.get().clone().into()));
+        return Ok(Some(loro::LoroValue::Container(value.get().clone().into())));
     }
     Err(PyTypeError::new_err("Invalid LoroValue"))
 }
 
+/// The entries of a dict or another mapping that are left.
+enum Entries<'py> {
+    Dict(std::vec::IntoIter<(Bound<'py, PyAny>, Bound<'py, PyAny>)>),
+    /// A mapping can compute its values, and reuse one object for all of them. So get a value
+    /// only when the one before it has been converted.
+    Mapping(Bound<'py, PyMapping>, std::vec::IntoIter<Bound<'py, PyAny>>),
+}
+
+impl<'py> Entries<'py> {
+    fn new(obj: &Bound<'py, PyAny>) -> PyResult<Self> {
+        if let Ok(dict) = obj.cast::<PyDict>() {
+            return Ok(Self::Dict(dict.iter().collect::<Vec<_>>().into_iter()));
+        }
+        let mapping = obj.cast::<PyMapping>()?;
+        let keys: Vec<_> = mapping.keys()?.iter().collect();
+        Ok(Self::Mapping(mapping.clone(), keys.into_iter()))
+    }
+
+    fn next(&mut self) -> PyResult<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
+        match self {
+            Self::Dict(entries) => Ok(entries.next()),
+            Self::Mapping(mapping, keys) => keys
+                .next()
+                .map(|key| Ok((key.clone(), mapping.get_item(&key)?)))
+                .transpose(),
+        }
+    }
+}
+
+/// Like [`Incoming`]. Each has the items that are left.
+enum Outgoing<'a, 'py> {
+    List(std::slice::Iter<'a, loro::LoroValue>, Bound<'py, PyList>),
+    Map(
+        Box<dyn Iterator<Item = (&'a String, &'a loro::LoroValue)> + 'a>,
+        Bound<'py, PyDict>,
+    ),
+}
+
+/// Create the object. A list or a map is empty until the items that it adds to `open` are done.
+fn start<'a, 'py>(
+    py: Python<'py>,
+    open: &mut Vec<Outgoing<'a, 'py>>,
+    value: &'a loro::LoroValue,
+) -> PyResult<Bound<'py, PyAny>> {
+    let is_container = matches!(value, loro::LoroValue::List(_) | loro::LoroValue::Map(_));
+    if is_container && open.len() == MAX_DEPTH_TO_PYTHON {
+        return Err(too_deep());
+    }
+    match value {
+        loro::LoroValue::List(list) => {
+            let ans = PyList::empty(py);
+            open.push(Outgoing::List(list.iter(), ans.clone()));
+            Ok(ans.into_any())
+        }
+        loro::LoroValue::Map(map) => {
+            let ans = PyDict::new(py);
+            open.push(Outgoing::Map(Box::new(map.iter()), ans.clone()));
+            Ok(ans.into_any())
+        }
+        value => scalar_to_pyobject(py, value),
+    }
+}
+
 pub fn loro_value_to_pyobject(py: Python<'_>, value: LoroValue) -> PyResult<Bound<'_, PyAny>> {
-    match value.0 {
-        loro::LoroValue::Null => Ok(py.None().into_pyobject(py)?.into_any().into_bound()),
-        loro::LoroValue::Bool(b) => Ok(PyBool::new(py, b)
-            .into_pyobject(py)?
-            .into_any()
-            .into_bound()),
-        loro::LoroValue::Double(f) => Ok(f.into_pyobject(py)?.into_any().into_bound()),
-        loro::LoroValue::I64(i) => Ok(i.into_pyobject(py)?.into_any().into_bound()),
-        loro::LoroValue::String(s) => Ok(s.to_string().into_pyobject(py)?.into_any().into_bound()),
-        loro::LoroValue::Binary(b) => Ok(b.as_slice().into_pyobject(py)?.into_any().into_bound()),
-        loro::LoroValue::List(l) => {
-            let list = l
-                .iter()
-                .map(|v| LoroValue(v.clone()).into_pyobject(py))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(list.into_pyobject(py)?.into_any().into_bound())
+    let mut open = Vec::new();
+    let ans = start(py, &mut open, &value.0)?;
+    while let Some(container) = open.last_mut() {
+        match container {
+            Outgoing::List(items, list) => match items.next() {
+                Some(value) => {
+                    let list = list.clone();
+                    list.append(start(py, &mut open, value)?)?;
+                }
+                None => drop(open.pop()),
+            },
+            Outgoing::Map(items, dict) => match items.next() {
+                Some((key, value)) => {
+                    let dict = dict.clone();
+                    dict.set_item(key, start(py, &mut open, value)?)?;
+                }
+                None => drop(open.pop()),
+            },
         }
-        loro::LoroValue::Map(m) => {
-            let dict = m
-                .iter()
-                .map(|(k, v)| Ok((k, LoroValue(v.clone()).into_pyobject(py)?)))
-                .collect::<Result<FxHashMap<_, _>, PyErr>>()?;
-            Ok(dict.into_pyobject(py)?.into_any().into_bound())
-        }
-        loro::LoroValue::Container(c) => Ok(ContainerID::from(&c)
-            .into_pyobject(py)?
-            .into_any()
-            .into_bound()),
+    }
+    Ok(ans)
+}
+
+fn scalar_to_pyobject<'py>(
+    py: Python<'py>,
+    value: &loro::LoroValue,
+) -> PyResult<Bound<'py, PyAny>> {
+    match value {
+        loro::LoroValue::Null => Ok(py.None().into_bound(py)),
+        loro::LoroValue::Bool(b) => Ok(PyBool::new(py, *b).to_owned().into_any()),
+        loro::LoroValue::Double(f) => Ok(f.into_pyobject(py)?.into_any()),
+        loro::LoroValue::I64(i) => Ok(i.into_pyobject(py)?.into_any()),
+        loro::LoroValue::String(s) => Ok(PyString::new(py, s).into_any()),
+        loro::LoroValue::Binary(b) => Ok(PyBytes::new(py, b).into_any()),
+        loro::LoroValue::Container(c) => Ok(ContainerID::from(c).into_pyobject(py)?.into_any()),
+        loro::LoroValue::List(_) | loro::LoroValue::Map(_) => unreachable!("not a scalar"),
     }
 }
 
@@ -598,26 +766,26 @@ impl From<ValueOrContainer> for loro::ValueOrContainer {
 impl From<loro::Container> for Container {
     fn from(value: loro::Container) -> Self {
         match value {
-            loro::Container::List(c) => Container::List(LoroList(c)),
-            loro::Container::Map(c) => Container::Map(LoroMap(c)),
-            loro::Container::MovableList(c) => Container::MovableList(LoroMovableList(c)),
-            loro::Container::Text(c) => Container::Text(LoroText(c)),
-            loro::Container::Tree(c) => Container::Tree(LoroTree(c)),
-            loro::Container::Counter(c) => Container::Counter(LoroCounter(c)),
-            loro::Container::Unknown(c) => Container::Unknown(LoroUnknown(c)),
+            loro::Container::List(c) => Container::List(LoroList::from(c)),
+            loro::Container::Map(c) => Container::Map(LoroMap::from(c)),
+            loro::Container::MovableList(c) => Container::MovableList(LoroMovableList::from(c)),
+            loro::Container::Text(c) => Container::Text(LoroText::from(c)),
+            loro::Container::Tree(c) => Container::Tree(LoroTree::from(c)),
+            loro::Container::Counter(c) => Container::Counter(LoroCounter::from(c)),
+            loro::Container::Unknown(c) => Container::Unknown(LoroUnknown::from(c)),
         }
     }
 }
 impl From<Container> for loro::Container {
     fn from(value: Container) -> Self {
         match value {
-            Container::List(c) => loro::Container::List(c.0),
-            Container::Map(c) => loro::Container::Map(c.0),
-            Container::MovableList(c) => loro::Container::MovableList(c.0),
-            Container::Text(c) => loro::Container::Text(c.0),
-            Container::Tree(c) => loro::Container::Tree(c.0),
-            Container::Counter(c) => loro::Container::Counter(c.0),
-            Container::Unknown(c) => loro::Container::Unknown(c.0),
+            Container::List(c) => loro::Container::List(c.0.into_inner()),
+            Container::Map(c) => loro::Container::Map(c.0.into_inner()),
+            Container::MovableList(c) => loro::Container::MovableList(c.0.into_inner()),
+            Container::Text(c) => loro::Container::Text(c.0.into_inner()),
+            Container::Tree(c) => loro::Container::Tree(c.0.into_inner()),
+            Container::Counter(c) => loro::Container::Counter(c.0.into_inner()),
+            Container::Unknown(c) => loro::Container::Unknown(c.0.into_inner()),
         }
     }
 }

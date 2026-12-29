@@ -19,12 +19,17 @@
 //! free-threading support: Python then enables the GIL when it imports loro. Always release
 //! the GIL here before changing that.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::fmt;
+use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use pyo3::{call::PyCallArgs, marker::Ungil, prelude::*};
+use crate::err::PyLoroError;
+use pyo3::{call::PyCallArgs, ffi, marker::Ungil, prelude::*};
 
 /// Calls into the core that do not hold the GIL all the time.
 static IN_CORE: AtomicUsize = AtomicUsize::new(0);
@@ -148,9 +153,176 @@ fn enter<T: Ungil>(may_call_python: bool, f: impl FnOnce() -> T + Ungil) -> T {
     })
 }
 
-/// Call into the core. The call may run Python callbacks.
-pub fn core<T: Ungil>(f: impl FnOnce() -> T + Ungil) -> T {
-    enter(true, f)
+thread_local! {
+    /// What callbacks of the innermost [`core`] call on this thread raised. `None` outside of
+    /// such a call.
+    static RAISED: RefCell<Option<Option<PyErr>>> = const { RefCell::new(None) };
+}
+
+/// Collects what callbacks raise. A callback can call Loro, so these nest: it holds what the
+/// call around it has collected, and dropping it puts that back.
+struct Raised(Option<Option<PyErr>>);
+
+impl Raised {
+    fn collect() -> Self {
+        Self(RAISED.replace(Some(None)))
+    }
+
+    fn finish(self) -> Option<PyErr> {
+        RAISED.take().flatten()
+    }
+}
+
+impl Drop for Raised {
+    fn drop(&mut self) {
+        // Drops an exception if the core panicked: the caller gets that panic.
+        RAISED.set(self.0.take());
+    }
+}
+
+/// Keep the exception for the end of the [`core`] call around the callback. The core is not
+/// told: it completes its operation, and the other subscribers get the event too. Python
+/// can raise only one exception, so it prints any further ones.
+fn raise_later(py: Python<'_>, error: PyErr) {
+    let rest = RAISED.with_borrow_mut(|raised| match raised {
+        Some(first @ None) => {
+            *first = Some(error);
+            None
+        }
+        _ => Some(error),
+    });
+    if let Some(error) = rest {
+        error.write_unraisable(py, None);
+    }
+}
+
+/// Call into the core. The call may run Python callbacks. Fails with the exception that one
+/// of them raised, after the operation is done.
+pub fn core<T: Ungil>(f: impl FnOnce() -> T + Ungil) -> PyResult<T> {
+    let raised = Raised::collect();
+    let result = enter(true, f);
+    match raised.finish() {
+        Some(error) => Err(error),
+        None => Ok(result),
+    }
+}
+
+/// [`core`] for an operation that can fail itself. If a callback raised too, this raises the
+/// exception of the callback, such as a `KeyboardInterrupt`. The error of the operation is
+/// then at the end of its `__context__` chain.
+pub fn try_core<T: Send, E: Send + Into<PyLoroError>>(
+    f: impl FnOnce() -> Result<T, E> + Ungil,
+) -> PyResult<T> {
+    let raised = Raised::collect();
+    let result = enter(true, f);
+    match (raised.finish(), result) {
+        (None, result) => result.map_err(|e| e.into().into()),
+        (Some(error), Ok(_)) => Err(error),
+        (Some(error), Err(context)) => Err(Python::attach(|py| {
+            let context: PyErr = context.into().into();
+            let mut last = error.value(py).clone().into_any();
+            // Python code can make the chain a cycle.
+            for _ in 0..100 {
+                match last.getattr("__context__") {
+                    Ok(next) if !next.is_none() => last = next,
+                    _ => {
+                        let _ = last.setattr("__context__", context.value(py));
+                        break;
+                    }
+                }
+            }
+            error
+        })),
+    }
+}
+
+/// [`core`] for a destructor, which cannot raise. Python prints the exception.
+// The functions that replace the deprecated ones need Python 3.12.
+#[allow(deprecated)]
+pub fn core_in_drop(f: impl FnOnce() + Ungil) {
+    let run = || {
+        if let Err(error) = core(f) {
+            Python::attach(|py| error.write_unraisable(py, None));
+        }
+    };
+    if CALLBACKS.load(SeqCst) == 0 {
+        return run();
+    }
+    // A failed call drops its temporary objects while its exception is set. A callback must
+    // not run with that, or it fails and the exception is lost.
+    Python::attach(|_py| {
+        let (mut kind, mut value, mut traceback) = (null_mut(), null_mut(), null_mut());
+        // SAFETY: the GIL is held. `PyErr_Restore` takes back the references, which may be
+        // null. `PyErr::take` does not fit: it panics for a `PanicException`.
+        unsafe { ffi::PyErr_Fetch(&mut kind, &mut value, &mut traceback) };
+        run();
+        unsafe { ffi::PyErr_Restore(kind, value, traceback) };
+    })
+}
+
+/// A handle of the core that keeps its document alive: a document, a container, an undo
+/// manager or a diff with containers. Dropping the last one commits the pending edits, which can run callbacks.
+pub struct Handle<T: Send>(ManuallyDrop<T>);
+
+impl<T: Send> Handle<T> {
+    pub fn into_inner(self) -> T {
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this` is not used again, and its destructor does not run.
+        unsafe { ManuallyDrop::take(&mut this.0) }
+    }
+}
+
+impl<T: Send> From<T> for Handle<T> {
+    fn from(inner: T) -> Self {
+        Self(ManuallyDrop::new(inner))
+    }
+}
+
+impl<T: Send> Deref for Handle<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Send> DerefMut for Handle<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T: Send + Clone> Clone for Handle<T> {
+    fn clone(&self) -> Self {
+        T::clone(self).into()
+    }
+}
+
+impl<T: Send + Default> Default for Handle<T> {
+    fn default() -> Self {
+        T::default().into()
+    }
+}
+
+impl<T: Send + fmt::Debug> fmt::Debug for Handle<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        T::fmt(self, f)
+    }
+}
+
+impl<T: Send> Drop for Handle<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is not used again.
+        let inner = unsafe { ManuallyDrop::take(&mut self.0) };
+        core_in_drop(move || drop(inner));
+    }
+}
+
+/// Run `f`, which makes several [`quick`] calls into the core, without another thread in between.
+/// `None` if another thread is in a call: then this one must let it have the GIL.
+pub fn if_alone<T>(_py: Python<'_>, f: impl FnOnce() -> T) -> Option<T> {
+    // The GIL is held, so no thread can start a call meanwhile. `f` must not run Python code.
+    (IN_CORE.load(SeqCst) == OWN_IN_CORE.get()).then(f)
 }
 
 /// Call into the core for an operation that never commits, emits events or runs a callback,
@@ -170,16 +342,20 @@ impl Callback {
         Self(callable)
     }
 
-    /// Take the GIL, build the arguments, call the callable and read its result.
+    /// Take the GIL, build the arguments, call the callable and read its result. `None` if
+    /// that raised an exception, which [`core`] then raises.
     pub fn call<A, R>(
         &self,
         args: impl FnOnce() -> A,
         read: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<R>,
-    ) -> PyResult<R>
+    ) -> Option<R>
     where
         A: for<'py> PyCallArgs<'py>,
     {
-        Python::attach(|py| read(&self.0.bind(py).call1(args())?))
+        Python::attach(|py| {
+            let result = self.0.bind(py).call1(args()).and_then(|r| read(&r));
+            result.map_err(|error| raise_later(py, error)).ok()
+        })
     }
 }
 

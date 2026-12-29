@@ -3,7 +3,7 @@ use std::sync::Arc;
 use loro::{ContainerTrait, LoroMap as LoroMapInner, PeerID};
 use pyo3::{exceptions::PyKeyError, prelude::*, PyErr};
 
-use crate::gil::{core, quick, Callback};
+use crate::gil::{core, quick, Callback, Handle};
 use crate::{
     doc::LoroDoc,
     err::PyLoroResult,
@@ -20,7 +20,7 @@ pub fn register_class(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[pyclass(frozen, mapping, from_py_object)]
 #[derive(Debug, Clone, Default)]
-pub struct LoroMap(pub LoroMapInner);
+pub struct LoroMap(pub Handle<LoroMapInner>);
 
 #[pymethods]
 impl LoroMap {
@@ -47,14 +47,17 @@ impl LoroMap {
 
     /// Iterate over the key-value pairs of the map.
     // TODO: why valueOrHandler?
-    pub fn for_each(&self, f: Py<PyAny>) {
+    pub fn for_each(&self, f: Py<PyAny>) -> PyResult<()> {
         let f = Callback::new(f);
+        let mut is_ok = true;
         core(|| {
             self.0.for_each(|key, v| {
-                f.call(|| (key, ValueOrContainer::from(v)), |_| Ok(()))
-                    .unwrap();
+                // Stop calling it once it raises.
+                let args = || (key, ValueOrContainer::from(v));
+                is_ok = is_ok && f.call(args, |_| Ok(())).is_some();
             })
-        })
+        })?;
+        Ok(())
     }
 
     /// Insert a key-value pair into the map.
@@ -155,29 +158,31 @@ impl LoroMap {
     }
 
     pub fn ensure_mergeable_list(&self, key: &str) -> PyLoroResult<LoroList> {
-        Ok(LoroList(quick(|| self.0.ensure_mergeable_list(key))?))
+        Ok(LoroList::from(quick(|| self.0.ensure_mergeable_list(key))?))
     }
 
     pub fn ensure_mergeable_map(&self, key: &str) -> PyLoroResult<LoroMap> {
-        Ok(LoroMap(quick(|| self.0.ensure_mergeable_map(key))?))
+        Ok(LoroMap::from(quick(|| self.0.ensure_mergeable_map(key))?))
     }
 
     pub fn ensure_mergeable_tree(&self, key: &str) -> PyLoroResult<LoroTree> {
-        Ok(LoroTree(quick(|| self.0.ensure_mergeable_tree(key))?))
+        Ok(LoroTree::from(quick(|| self.0.ensure_mergeable_tree(key))?))
     }
 
     pub fn ensure_mergeable_movable_list(&self, key: &str) -> PyLoroResult<LoroMovableList> {
-        Ok(LoroMovableList(quick(|| {
+        Ok(LoroMovableList::from(quick(|| {
             self.0.ensure_mergeable_movable_list(key)
         })?))
     }
 
     pub fn ensure_mergeable_text(&self, key: &str) -> PyLoroResult<LoroText> {
-        Ok(LoroText(quick(|| self.0.ensure_mergeable_text(key))?))
+        Ok(LoroText::from(quick(|| self.0.ensure_mergeable_text(key))?))
     }
 
     pub fn ensure_mergeable_counter(&self, key: &str) -> PyLoroResult<LoroCounter> {
-        Ok(LoroCounter(quick(|| self.0.ensure_mergeable_counter(key))?))
+        Ok(LoroCounter::from(quick(|| {
+            self.0.ensure_mergeable_counter(key)
+        })?))
     }
 
     /// Delete all key-value pairs in the map.
@@ -204,8 +209,8 @@ impl LoroMap {
         quick(|| self.0.get_last_editor(key))
     }
 
-    pub fn doc(&self) -> Option<LoroDoc> {
-        core(|| self.0.doc()).map(|doc| doc.into())
+    pub fn doc(&self) -> PyResult<Option<LoroDoc>> {
+        Ok(core(|| self.0.doc())?.map(|doc| doc.into()))
     }
 
     /// Subscribe the events of a container.
@@ -219,13 +224,13 @@ impl LoroMap {
     /// - `doc.export(mode)` is called.
     /// - `doc.import(data)` is called.
     /// - `doc.checkout(version)` is called.
-    pub fn subscribe(&self, callback: Py<PyAny>) -> Option<Subscription> {
+    pub fn subscribe(&self, callback: Py<PyAny>) -> PyResult<Option<Subscription>> {
         let callback = Callback::new(callback);
         let subscription = core(|| {
             self.0.subscribe(Arc::new(move |e| {
-                callback.call(|| (DiffEvent::from(e),), |_| Ok(())).unwrap();
+                callback.call(|| (DiffEvent::from(e),), |_| Ok(()));
             }))
-        });
-        subscription.map(|s| s.into())
+        })?;
+        Ok(subscription.map(|s| s.into()))
     }
 }
