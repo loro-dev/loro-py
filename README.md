@@ -80,6 +80,10 @@ maturin develop
 - `Awareness` can be used by several threads. Small value objects such as `VersionRange` still
   raise `RuntimeError` if one thread changes them while another one uses them.
 - Storing a dict that another thread changes meanwhile no longer raises a `PanicException`.
+- `VersionRange.from_map()` raises `TypeError` for wrong keys or values instead of a
+  `PanicException`.
+- Values of other clients can be read up to 1200 levels deep instead of 2000. Python 3.14t can
+  crash when it frees deeper ones on a thread with a small stack.
 
 ## 1.21.4
 

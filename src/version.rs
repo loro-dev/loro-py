@@ -92,14 +92,10 @@ impl VersionRange {
     #[classmethod]
     pub fn from_map(_cls: &Bound<'_, PyType>, map: Bound<'_, PyDict>) -> PyLoroResult<Self> {
         let mut ans = Self::new();
-        for peer in map.keys() {
-            let peer = peer.extract::<PeerID>().unwrap();
-            let (start, end) = map
-                .get_item(peer)?
-                .unwrap()
-                .extract::<(Counter, Counter)>()
-                .unwrap();
-            ans.insert(peer, start, end);
+        // A copy, because iterating panics if another thread changes the dict meanwhile.
+        for (peer, span) in map.copy()? {
+            let (start, end) = span.extract::<(Counter, Counter)>()?;
+            ans.insert(peer.extract()?, start, end);
         }
         Ok(ans)
     }

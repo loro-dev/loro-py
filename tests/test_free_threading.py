@@ -6,9 +6,18 @@ import subprocess
 import sys
 import sysconfig
 import threading
+import time
 
 import pytest
-from loro import Awareness, EphemeralStore, ExportMode, LoroDoc, UndoManager
+from loro import (
+    Awareness,
+    EphemeralStore,
+    ExportMode,
+    LoroDoc,
+    TextDelta,
+    UndoManager,
+    VersionRange,
+)
 
 THREADS = 6
 
@@ -41,26 +50,38 @@ def test_the_import_does_not_enable_the_gil():
     subprocess.run([sys.executable, "-W", "error", "-c", code], check=True, env=env)
 
 
-def test_a_dict_that_changes_while_it_is_stored():
-    shared, stop = {str(i): i for i in range(50)}, threading.Event()
+def store(shared):
     values = LoroDoc().get_map("m")
+    values.insert("k", shared)
+    assert values.get_value()["k"]["49"] == [49, 50]
+
+
+@pytest.mark.parametrize("read", [store, lambda d: TextDelta.Insert("a", d), VersionRange.from_map])
+def test_a_dict_that_changes_while_it_is_read(read):
+    key, pair = (int, tuple) if read == VersionRange.from_map else (str, list)
+    shared, stop = {key(i): pair([i, i + 1]) for i in range(50)}, threading.Event()
 
     def change():
         n = 0
         while not stop.is_set():
             n += 1
-            shared[f"new{n % 100}"] = n
-            shared.pop(f"new{(n + 50) % 100}", None)
+            shared[key(100 + n % 100)] = pair([n, n + 1])
+            shared.pop(key(100 + (n + 50) % 100), None)
 
-    def store():
+    def read_often():
         try:
             for _ in range(2000):
-                values.insert("k", shared)
+                read(shared)
         finally:
             stop.set()
 
-    run(change, store)
-    assert values.get_value()["k"]["49"] == 49
+    run(change, read_often)
+
+
+def test_a_version_range_of_something_else():
+    for wrong in ({"a": (1, 2)}, {1: 2}):
+        with pytest.raises(TypeError):
+            VersionRange.from_map(wrong)
 
 
 def test_awareness_is_shared():
@@ -111,6 +132,8 @@ def test_garbage_collection_next_to_callbacks():
     def collect():
         while not stop.is_set():
             gc.collect()
+            # Without this, Python 3.14t can keep the other threads waiting for a minute.
+            time.sleep(0.0001)
 
     run(collect, *[edit] * 4)
     for sub in subs:
