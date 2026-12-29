@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashMap, sync::Mutex};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap, sync::Mutex};
 
 use loro::FractionalIndex;
 use pyo3::{
@@ -233,7 +233,13 @@ enum Entries<'py> {
 impl<'py> Entries<'py> {
     fn new(obj: &Bound<'py, PyAny>) -> PyResult<Self> {
         if let Ok(dict) = obj.cast::<PyDict>() {
-            return Ok(Self::Dict(dict.iter().collect::<Vec<_>>().into_iter()));
+            // `iter` panics if another thread changes the dict meanwhile.
+            let entries = RefCell::new(Vec::with_capacity(dict.len()));
+            dict.locked_for_each(|key, value| {
+                entries.borrow_mut().push((key, value));
+                Ok(())
+            })?;
+            return Ok(Self::Dict(entries.into_inner().into_iter()));
         }
         let mapping = obj.cast::<PyMapping>()?;
         let keys: Vec<_> = mapping.keys()?.iter().collect();

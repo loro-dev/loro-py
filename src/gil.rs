@@ -15,30 +15,60 @@
 //!   callback is registered ([`CALLBACKS`] is 0).
 //!
 //! Both counters only leave 0 while the GIL is held, so a thread holding the GIL reads
-//! values that stay true until its call returns. This relies on the module not declaring
-//! free-threading support: Python then enables the GIL when it imports loro. Always release
-//! the GIL here before changing that.
+//! values that stay true until its call returns.
+//!
+//! Without a GIL (a free-threaded build, [`FREE_THREADED`]) other threads run at any time, so
+//! none of this can be known, and every call detaches from the interpreter. It has to: Python
+//! stops all attached threads, for example to collect garbage. A thread that waits in the core
+//! while attached cannot stop, so the thread it waits for would never get out of its callback.
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use crate::err::PyLoroError;
 use pyo3::{call::PyCallArgs, ffi, marker::Ungil, prelude::*};
 
+/// Whether this is built for a Python without a GIL. Such a Python can still run with one, if
+/// another module needs it. That makes no difference here.
+pub const FREE_THREADED: bool = cfg!(Py_GIL_DISABLED);
+
 /// Calls into the core that do not hold the GIL all the time.
-static IN_CORE: AtomicUsize = AtomicUsize::new(0);
+static IN_CORE: InCore = InCore([const { Shard(AtomicUsize::new(0)) }; SHARDS]);
+/// Without a GIL every call counts itself. Threads that all wrote to one counter would slow
+/// each other down, so they are spread over several.
+const SHARDS: usize = if FREE_THREADED { 64 } else { 1 };
+struct InCore([Shard; SHARDS]);
+/// As large as what processors share, which is up to 128 bytes.
+#[repr(align(128))]
+struct Shard(AtomicUsize);
+
+impl InCore {
+    fn total(&self) -> usize {
+        self.0.iter().map(|shard| shard.0.load(SeqCst)).sum()
+    }
+
+    /// The calls of other threads.
+    fn others(&self) -> usize {
+        self.total() - OWN_IN_CORE.get()
+    }
+}
 /// Calls of [`before_fork`] whose fork is not over.
 static FORKING: AtomicUsize = AtomicUsize::new(0);
-/// Until when calls wait for the forks. Locked only while the GIL is held, so never during
-/// the fork of another thread.
-static FORKS_END: Mutex<Option<Instant>> = Mutex::new(None);
+/// Until when calls wait for the forks, in milliseconds since [`START`]. Not a mutex: another
+/// thread could have it locked during the fork.
+static FORKS_END: AtomicU64 = AtomicU64::new(0);
+/// Set by [`register_fork_hooks`], before the first fork that uses it.
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
+    /// Which shard of [`IN_CORE`] this thread uses.
+    static SHARD: usize = NEXT_SHARD.fetch_add(1, SeqCst) % SHARDS;
     /// The part of [`IN_CORE`] that is this thread's. More than one if a callback calls Loro.
     static OWN_IN_CORE: Cell<usize> = const { Cell::new(0) };
     /// The part of [`FORKING`] that is this thread's.
@@ -51,7 +81,7 @@ struct Entered;
 
 impl Entered {
     fn new() -> Self {
-        IN_CORE.fetch_add(1, SeqCst);
+        IN_CORE.0[SHARD.with(|s| *s)].0.fetch_add(1, SeqCst);
         OWN_IN_CORE.set(OWN_IN_CORE.get() + 1);
         Self
     }
@@ -60,7 +90,7 @@ impl Entered {
 impl Drop for Entered {
     fn drop(&mut self) {
         OWN_IN_CORE.set(OWN_IN_CORE.get() - 1);
-        IN_CORE.fetch_sub(1, SeqCst);
+        IN_CORE.0[SHARD.with(|s| *s)].0.fetch_sub(1, SeqCst);
     }
 }
 
@@ -77,13 +107,12 @@ const MAX_HOLD: Duration = Duration::from_secs(2);
 /// inside are done. That includes their callbacks, which can run while the core has a lock.
 #[pyfunction]
 fn before_fork(py: Python<'_>) {
+    let now = Instant::now();
+    // First the end: a call that sees the fork reads it.
+    FORKS_END.fetch_max(millis(now + MAX_HOLD), SeqCst);
     FORKING.fetch_add(1, SeqCst);
     OWN_FORKING.set(OWN_FORKING.get() + 1);
-    let now = Instant::now();
-    *forks_end() = Some(now + MAX_HOLD);
-    wait_while(py, || {
-        IN_CORE.load(SeqCst) > OWN_IN_CORE.get() && now.elapsed() < MAX_FORK_WAIT
-    });
+    wait_while(py, || IN_CORE.others() > 0 && now.elapsed() < MAX_FORK_WAIT);
 }
 
 #[pyfunction]
@@ -100,11 +129,16 @@ fn after_fork_in_parent() {
 fn after_fork_in_child() {
     OWN_FORKING.set(0);
     FORKING.store(0, SeqCst);
-    IN_CORE.store(OWN_IN_CORE.get(), SeqCst);
+    for shard in &IN_CORE.0 {
+        shard.0.store(0, SeqCst);
+    }
+    IN_CORE.0[SHARD.with(|s| *s)]
+        .0
+        .store(OWN_IN_CORE.get(), SeqCst);
 }
 
-fn forks_end() -> std::sync::MutexGuard<'static, Option<Instant>> {
-    FORKS_END.lock().unwrap_or_else(|e| e.into_inner())
+fn millis(time: Instant) -> u64 {
+    time.duration_since(*START).as_millis() as u64
 }
 
 /// Let other threads take the GIL while `condition` holds.
@@ -114,17 +148,26 @@ fn wait_while(py: Python<'_>, condition: impl Fn() -> bool) {
     }
 }
 
-/// Wait for the forks of other threads. Not in a callback: the fork waits for the core call
-/// around it.
-fn wait_for_forks(py: Python<'_>) {
-    if OWN_IN_CORE.get() == 0 && OWN_FORKING.get() == 0 {
-        wait_while(py, || {
-            FORKING.load(SeqCst) > 0 && forks_end().is_some_and(|end| Instant::now() < end)
-        });
+/// Count a call, after the forks of other threads. It does not wait in a callback: the fork
+/// waits for the core call around it.
+fn enter_after_forks(py: Python<'_>) -> Entered {
+    let is_first = OWN_IN_CORE.get() == 0 && OWN_FORKING.get() == 0;
+    let must_wait =
+        || is_first && FORKING.load(SeqCst) > 0 && millis(Instant::now()) < FORKS_END.load(SeqCst);
+    loop {
+        // Count first, then look for forks. A fork does it the other way around, so without a
+        // GIL too at least one of the two sees the other.
+        let entered = Entered::new();
+        if !must_wait() {
+            return entered;
+        }
+        drop(entered);
+        wait_while(py, must_wait);
     }
 }
 
 pub fn register_fork_hooks(py: Python<'_>) -> PyResult<()> {
+    LazyLock::force(&START);
     let os = py.import("os")?;
     // Windows has no fork.
     if os.hasattr("register_at_fork")? {
@@ -141,14 +184,14 @@ pub fn register_fork_hooks(py: Python<'_>) -> PyResult<()> {
 }
 
 fn enter<T: Ungil>(may_call_python: bool, f: impl FnOnce() -> T + Ungil) -> T {
-    let can_block = IN_CORE.load(SeqCst) > 0 || (may_call_python && CALLBACKS.load(SeqCst) > 0);
+    let can_block =
+        FREE_THREADED || IN_CORE.total() > 0 || (may_call_python && CALLBACKS.load(SeqCst) > 0);
     if !can_block {
         return f();
     }
     Python::attach(|py| {
-        wait_for_forks(py);
         // Dropped after the GIL is taken back.
-        let _entered = Entered::new();
+        let _entered = enter_after_forks(py);
         py.detach(f)
     })
 }
@@ -245,7 +288,7 @@ pub fn core_in_drop(f: impl FnOnce() + Ungil) {
             Python::attach(|py| error.write_unraisable(py, None));
         }
     };
-    if CALLBACKS.load(SeqCst) == 0 {
+    if !FREE_THREADED && CALLBACKS.load(SeqCst) == 0 {
         return run();
     }
     // A failed call drops its temporary objects while its exception is set. A callback must
@@ -324,10 +367,11 @@ impl<T: Send> Drop for Handle<T> {
 }
 
 /// Run `f`, which makes several [`quick`] calls into the core, without another thread in between.
-/// `None` if another thread is in a call: then this one must let it have the GIL.
+/// `None` if another thread is in a call: then this one must let it have the GIL. Always
+/// `None` without a GIL.
 pub fn if_alone<T>(_py: Python<'_>, f: impl FnOnce() -> T) -> Option<T> {
     // The GIL is held, so no thread can start a call meanwhile. `f` must not run Python code.
-    (IN_CORE.load(SeqCst) == OWN_IN_CORE.get()).then(f)
+    (!FREE_THREADED && IN_CORE.others() == 0).then(f)
 }
 
 /// Call into the core for an operation that never commits, emits events or runs a callback,

@@ -1,5 +1,9 @@
 #![allow(deprecated)]
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    sync::{Mutex, MutexGuard},
+};
 
 use loro::{awareness::EphemeralEventTrigger, LoroError, PeerID};
 use pyo3::{prelude::*, types::PyBytes};
@@ -16,51 +20,59 @@ pub fn register_class(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-#[pyclass]
-pub struct Awareness(loro::awareness::Awareness);
+/// The core type is not thread-safe. The lock is only held for one of its methods, none of which
+/// calls Python.
+#[pyclass(frozen)]
+pub struct Awareness(Mutex<loro::awareness::Awareness>);
+
+impl Awareness {
+    fn lock(&self) -> MutexGuard<'_, loro::awareness::Awareness> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 #[pymethods]
 impl Awareness {
     #[new]
     pub fn new(peer: PeerID, timeout: i64) -> Self {
-        Self(loro::awareness::Awareness::new(peer, timeout))
+        Self(Mutex::new(loro::awareness::Awareness::new(peer, timeout)))
     }
 
     pub fn encode(&self, peers: Vec<PeerID>) -> Cow<'_, [u8]> {
-        let ans: Vec<u8> = self.0.encode(&peers);
+        let ans: Vec<u8> = self.lock().encode(&peers);
         Cow::Owned(ans)
     }
 
     pub fn encode_all(&self) -> Cow<'_, [u8]> {
-        let ans: Vec<u8> = self.0.encode_all();
+        let ans: Vec<u8> = self.lock().encode_all();
         Cow::Owned(ans)
     }
 
-    pub fn apply(&mut self, encoded_peers_info: Bound<'_, PyBytes>) -> AwarenessPeerUpdate {
-        let (updated, added) = self.0.apply(encoded_peers_info.as_bytes());
+    pub fn apply(&self, encoded_peers_info: Bound<'_, PyBytes>) -> AwarenessPeerUpdate {
+        let (updated, added) = self.lock().apply(encoded_peers_info.as_bytes());
         AwarenessPeerUpdate { updated, added }
     }
 
     #[setter]
     #[pyo3(name = "local_state")]
-    pub fn set_local_state(&mut self, value: LoroValue) {
-        self.0.set_local_state(value);
+    pub fn set_local_state(&self, value: LoroValue) {
+        self.lock().set_local_state(value);
     }
 
     #[getter]
     #[pyo3(name = "local_state")]
     pub fn get_local_state(&self) -> Option<LoroValue> {
-        self.0.get_local_state().map(|x| x.into())
+        self.lock().get_local_state().map(|x| x.into())
     }
 
-    pub fn remove_outdated(&mut self) -> Vec<PeerID> {
-        self.0.remove_outdated()
+    pub fn remove_outdated(&self) -> Vec<PeerID> {
+        self.lock().remove_outdated()
     }
 
     #[getter]
     #[pyo3(name = "all_states")]
     pub fn get_all_states(&self) -> HashMap<PeerID, PeerInfo> {
-        self.0
+        self.lock()
             .get_all_states()
             .iter()
             .map(|(p, i)| (*p, i.into()))
@@ -69,7 +81,7 @@ impl Awareness {
 
     #[getter]
     pub fn peer(&self) -> PeerID {
-        self.0.peer()
+        self.lock().peer()
     }
 }
 

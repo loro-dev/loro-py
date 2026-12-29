@@ -13,8 +13,8 @@ on:
 permissions:
   contents: read
 
-# Each platform builds one abi3 wheel, which runs on every CPython from 3.8 on
-# (`pyo3/abi3-py38` in pyproject.toml).
+# Each platform builds one abi3 wheel, which runs on every CPython with a GIL from 3.9
+# on (`pyo3/abi3-py39` in pyproject.toml).
 jobs:
   linux:
     runs-on: ${{ matrix.platform.runner }}
@@ -139,6 +139,53 @@ jobs:
           name: wheels-macos-${{ matrix.platform.target }}
           path: dist
 
+  # Python without a GIL cannot use the wheels above. 3.14t needs its own, and one abi3t wheel
+  # is for every such Python from 3.15 on. Only common platforms, as PyPI limits the space of a
+  # project. The others build the sdist.
+  free-threaded:
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.14t", "3.15t"]
+        platform:
+          - { name: linux-x86_64, runner: ubuntu-22.04, target: x86_64, manylinux: auto }
+          - { name: linux-aarch64, runner: ubuntu-22.04, target: aarch64, manylinux: auto }
+          - { name: musllinux-x86_64, runner: ubuntu-22.04, target: x86_64, manylinux: musllinux_1_2 }
+          - { name: musllinux-aarch64, runner: ubuntu-22.04, target: aarch64, manylinux: musllinux_1_2 }
+          - { name: windows-x64, runner: windows-latest, target: x64 }
+          - { name: macos-x86_64, runner: macos-15-intel, target: x86_64 }
+          - { name: macos-aarch64, runner: macos-15, target: aarch64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build wheels
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: >-
+            --release --locked --out dist
+            --interpreter ${{ runner.os == 'Linux' && format('python{0}', matrix.python) || 'python' }}
+            ${{ matrix.python == '3.15t' && '--features pyo3/abi3t-py315' || '' }}
+          sccache: "true"
+          manylinux: ${{ matrix.platform.manylinux }}
+      # The abi3t wheel also runs with a GIL, but there the wheel above is better: it only
+      # releases the GIL when it has to.
+      - name: Offer the abi3t wheel only to Python without a GIL
+        if: ${{ matrix.python == '3.15t' }}
+        shell: bash
+        run: |
+          [ "$RUNNER_OS" != Linux ] || sudo chown -R "$(id -u)" dist
+          python -m pip install wheel
+          python -m wheel tags --remove --abi-tag abi3t dist/*.whl
+      - name: Upload wheels
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.platform.name }}-${{ matrix.python }}
+          path: dist
+
   sdist:
     runs-on: ubuntu-latest
     steps:
@@ -159,7 +206,7 @@ jobs:
     environment: release
     runs-on: ubuntu-latest
     if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
-    needs: [linux, musllinux, windows, macos, sdist]
+    needs: [linux, musllinux, windows, macos, free-threaded, sdist]
     permissions:
       # Use to sign the release artifacts
       id-token: write

@@ -48,7 +48,7 @@ doc.commit()
 
 ### Prerequisites
 
-- Python 3.8+
+- Python 3.9+
 - Rust toolchain
 - [maturin](https://github.com/PyO3/maturin)
 
@@ -68,6 +68,18 @@ cd loro-py
 pip install maturin
 maturin develop
 ```
+
+## Unreleased
+
+- Python without a GIL (free-threaded, 3.14t and later) is supported: importing loro no longer
+  enables the GIL, and threads that use different documents run at the same time. Threads that
+  use one document still take turns in it. There are wheels for Linux and macOS on x86-64 and
+  ARM64, and for Windows on x64.
+- Python 3.8 is no longer supported. PyO3 0.30, which lets such threads run at the same time,
+  needs 3.9.
+- `Awareness` can be used by several threads. Small value objects such as `VersionRange` still
+  raise `RuntimeError` if one thread changes them while another one uses them.
+- Storing a dict that another thread changes meanwhile no longer raises a `PanicException`.
 
 ## 1.21.4
 
