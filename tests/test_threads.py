@@ -90,17 +90,36 @@ def work(i):
         text.insert(0, "x")
         doc.commit()
         undo.can_undo()
-        try:
-            undo.undo()
-        except BaseException as error:
-            # Loro 1.21.3 can fail an undo that races with another thread's edit, also
-            # from Rust. The failed step is rolled back.
-            assert "Index out of bound" in str(error) or "not contained" in str(error), error
+        undo.undo()
 run(work)
 doc.commit()
 replica = LoroDoc()
 replica.import_(doc.export(ExportMode.Snapshot()))
 assert replica.get_deep_value() == doc.get_deep_value()
+""",
+    # Each document sends its edits to the other one, from a callback.
+    "undo_in_mirrored_documents": """
+docs = [doc, LoroDoc()]
+subs = [
+    a.subscribe_local_update(lambda update, b=b: b.import_(update) and True)
+    for a, b in (docs, docs[::-1])
+]
+undos = [UndoManager(d) for d in docs]
+for undo in undos:
+    undo.set_merge_interval(0)
+def work(i):
+    d, undo = docs[i % 2], undos[i % 2]
+    for n in range(ROUNDS // 4):
+        d.get_text("text").insert(0, "x")
+        d.commit()
+        if n % 2:
+            undo.undo()
+run(work)
+for a, b in (docs, docs[::-1]):
+    a.commit()
+    a.import_(b.export(ExportMode.Updates(a.oplog_vv)))
+assert docs[0].get_deep_value() == docs[1].get_deep_value()
+assert doc.oplog_vv == docs[1].oplog_vv
 """,
     "unsubscribe": """
 def work(i):

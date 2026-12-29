@@ -69,8 +69,25 @@ pip install maturin
 maturin develop
 ```
 
-## Unreleased
+## 1.21.4
 
+Uses Loro core 1.21.4.
+
+Fixes of the core:
+
+- Callbacks may use the document. Doing so could hang forever, also on one thread.
+- Threads that share a document no longer deadlock with callbacks or read the content of an old
+  version while another thread runs `diff()`, `fork_at()` or some exports.
+- `undo()` and `redo()` no longer fail when another thread edits the document at the same time.
+- `revert_to()` on trees no longer writes about twice as many operations each time.
+- `commit()` can return before its event is delivered, if another thread is in a callback of the
+  document. That thread then delivers it.
+- Deleting a subtree is reported as one deletion of its root.
+
+Changes of the binding:
+
+- Reading child containers and dropping handles no longer slows down next to a busy Python
+  thread.
 - An exception raised in a callback reaches the caller as it is. It used to become a
   `pyo3_runtime.PanicException`, so Ctrl-C in a callback did not raise `KeyboardInterrupt`.
   The operation is completed and the other subscribers are called before it is raised.

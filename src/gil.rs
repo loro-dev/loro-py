@@ -261,7 +261,8 @@ pub fn core_in_drop(f: impl FnOnce() + Ungil) {
 }
 
 /// A handle of the core that keeps its document alive: a document, a container, an undo
-/// manager or a diff with containers. Dropping the last one commits the pending edits, which can run callbacks.
+/// manager or a diff with containers. Dropping the last one commits the pending edits, which can
+/// run callbacks.
 pub struct Handle<T: Send>(ManuallyDrop<T>);
 
 impl<T: Send> Handle<T> {
@@ -314,7 +315,11 @@ impl<T: Send> Drop for Handle<T> {
     fn drop(&mut self) {
         // SAFETY: `self.0` is not used again.
         let inner = unsafe { ManuallyDrop::take(&mut self.0) };
-        core_in_drop(move || drop(inner));
+        // Only the last handle commits. Releasing the GIL for each one would be slow.
+        let last = loro::drop_except_last_handles(inner);
+        if !last.is_empty() {
+            core_in_drop(move || drop(last));
+        }
     }
 }
 

@@ -1,14 +1,14 @@
 import base64
-import os
 import re
 import subprocess
 import sys
 import threading
+import time
 import zlib
 from collections.abc import Mapping
 
 import pytest
-from loro import LoroDoc, LoroList, LoroMovableList
+from loro import LoroDoc, LoroList, LoroMap, LoroMovableList
 
 # Updates that push a list nested this deep to the list "l", written by a client without a limit.
 DEEP_LISTS = {
@@ -162,7 +162,6 @@ def test_a_slice_does_not_mix_versions_that_are_checked_out(kind):
         finally:
             done.set()
 
-    # In 1.21.3 a checkout waits until no callback of its document runs, so use another one.
     run_during_a_callback(busy_doc(), checkout, read)
 
 
@@ -183,9 +182,6 @@ ASSIGNMENTS = pytest.mark.parametrize(
 )
 
 
-@pytest.mark.xfail(
-    strict=False, reason="edits of other threads can get into `apply_diff` in the 1.21.3 core"
-)
 @KINDS
 @ASSIGNMENTS
 def test_threads_that_assign_the_same_item_keep_the_others(kind, assign):
@@ -260,10 +256,7 @@ def test_an_edit_that_is_not_allowed_fails_the_same_way_next_to_other_threads(ki
         assert len(errors) == 1 and "Panic" not in errors[0][0].__name__, (case, errors)
         return errors[0][0], re.sub(r"\d{5,}", "", errors[0][1])
 
-    cases = ["deleted", "detached"]
-    # With the 1.21.3 core, every edit in a pre-commit callback hangs.
-    if os.environ.get("LORO_NEWER_CORE"):
-        cases.append("pre_commit")
+    cases = ["deleted", "detached", "pre_commit"]
     alone, contended = [check(case) for case in cases], []
     run_during_a_callback(busy_doc(), lambda: contended.extend(check(case) for case in cases))
     assert contended == alone
@@ -330,3 +323,37 @@ def test_a_slice_of_a_list_without_a_document(new):
         items.push(i)
     for s in (slice(None), slice(1, 3), slice(None, None, -2), slice(4, 1), slice(-2, None)):
         assert [v.value for v in items[s]] == list(range(5))[s]
+
+
+def test_dropping_a_handle_keeps_the_gil():
+    """Unless it is the last one of its document: getting the GIL back from a busy thread takes
+    a whole switch interval."""
+    doc = LoroDoc()
+    items = doc.get_list("l")
+    items.push_container(LoroMap())
+    doc.commit()
+    subscription = doc.subscribe_root(lambda _: None)
+    stop, turns = False, 0
+
+    def work():
+        nonlocal turns
+        while not stop:
+            turns += 1
+            time.sleep(0)
+
+    thread = threading.Thread(target=work)
+    interval = sys.getswitchinterval()
+    # From now on the thread runs only when this one releases the GIL.
+    sys.setswitchinterval(100)
+    thread.start()
+    try:
+        before = turns
+        for _ in range(5000):
+            items.get(0)
+        during = turns - before
+    finally:
+        stop = True
+        sys.setswitchinterval(interval)
+        thread.join()
+    subscription.unsubscribe()
+    assert during == 0
