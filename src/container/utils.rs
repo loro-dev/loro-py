@@ -46,7 +46,7 @@ pub fn slice_indices_positions(indices: &PySliceIndices) -> Vec<usize> {
 /// Get the indices of a slice. `slice.indices` calls the `__index__` of its parts, which can be
 /// Python code. This calls it once, before anything of the list is read.
 pub fn plain_slice<'py>(slice: &Bound<'py, PySlice>) -> PyResult<Bound<'py, PySlice>> {
-    let parts = ["start", "stop", "step"].map(|name| {
+    let part = |name| {
         let part = slice.getattr(name)?;
         if part.is_none() || part.is_exact_instance_of::<PyInt>() {
             Ok(part)
@@ -56,9 +56,9 @@ pub fn plain_slice<'py>(slice: &Bound<'py, PySlice>) -> PyResult<Bound<'py, PySl
                 .import("operator")?
                 .call_method1("index", (part,))
         }
-    });
-    let [start, stop, step] = parts;
-    let slice = slice.get_type().call1((start?, stop?, step?))?;
+    };
+    let parts = (part("start")?, part("stop")?, part("step")?);
+    let slice = slice.get_type().call1(parts)?;
     Ok(slice.cast_into::<PySlice>()?)
 }
 
@@ -144,9 +144,15 @@ pub fn replace_items(py: Python<'_>, list: &impl AnyList, edits: Vec<Replace>) -
     if let Some(result) = if_alone(py, replace) {
         return Ok(result?);
     }
+    // `apply_diff` skips a deleted container, and it and `doc` panic in a pre-commit callback, so first get
+    // the error that an edit has: deleting nothing fails if the document cannot be edited.
+    quick(|| list.delete(0, 0))?;
     let Some(doc) = quick(|| list.doc()) else {
         return Ok(quick(replace)?);
     };
+    if quick(|| list.is_deleted()) {
+        return Ok(quick(replace)?);
+    }
     // The core applies a diff without the edits of other threads in between.
     let doc = Handle::from(doc);
     let mut items = Vec::new();

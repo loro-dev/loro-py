@@ -1,4 +1,6 @@
 import base64
+import os
+import re
 import subprocess
 import sys
 import threading
@@ -211,6 +213,51 @@ def test_a_rejected_value_does_not_delete_the_old_one(kind, assign, nested):
     with pytest.raises(BaseException, match="[Cc]ontainer"):
         assign(items, [{"k": container}] if nested else container)
     assert items.get_value() == [1, 2]
+
+
+def delete_first_slice(items, _value):
+    del items[:1]
+
+
+@KINDS
+@pytest.mark.parametrize("edit", [set_first, set_first_slice, delete_first_slice])
+def test_an_edit_that_is_not_allowed_fails_the_same_way_next_to_other_threads(kind, edit):
+    def check(case):
+        doc = LoroDoc()
+        new = {"list": LoroList, "movable_list": LoroMovableList}[kind]
+        items = doc.get_map("m").insert_container("l", new())
+        items.push(1)
+        doc.commit()
+        errors = []
+
+        def attempt(*_args):
+            try:
+                edit(items, 2)
+            except BaseException as error:
+                errors.append((type(error), str(error)))
+            return True
+
+        if case == "deleted":
+            doc.get_map("m").delete("l")
+            attempt()
+        elif case == "detached":
+            doc.detach()
+            attempt()
+        else:
+            subscription = doc.subscribe_pre_commit(attempt)
+            doc.get_map("m").insert("k", 1)
+            doc.commit()
+            subscription.unsubscribe()
+        assert len(errors) == 1 and "Panic" not in errors[0][0].__name__, (case, errors)
+        return errors[0][0], re.sub(r"\d{5,}", "", errors[0][1])
+
+    cases = ["deleted", "detached"]
+    # With the 1.21.3 core, every edit in a pre-commit callback hangs.
+    if os.environ.get("LORO_NEWER_CORE"):
+        cases.append("pre_commit")
+    alone, contended = [check(case) for case in cases], []
+    run_during_a_callback(busy_doc(), lambda: contended.extend(check(case) for case in cases))
+    assert contended == alone
 
 
 @KINDS
