@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use super::utils::read_slice;
 use crate::gil::{core, quick, Callback, Handle};
 use crate::{
     container::utils::{py_any_to_loro_values, slice_indices_positions, SliceOrInt},
@@ -76,18 +77,17 @@ impl LoroMovableList {
     ) -> PyResult<Bound<'py, PyAny>> {
         match index {
             SliceOrInt::Slice(slice) => {
-                let indices = slice.indices(quick(|| self.0.len()) as isize)?;
-                let mut i = indices.start;
-                let mut list: Vec<ValueOrContainer> = Vec::with_capacity(indices.slicelength);
-
-                for _ in 0..indices.slicelength {
-                    list.push(
-                        quick(|| self.0.get(i as usize))
-                            .ok_or(PyIndexError::new_err("index out of range"))?
-                            .into(),
-                    );
-                    i += indices.step;
-                }
+                let list = read_slice(
+                    &slice,
+                    &*self.0,
+                    |list| quick(|| list.len()),
+                    |list, i| quick(|| list.get(i)),
+                    |list| {
+                        let mut all = Vec::new();
+                        quick(|| list.for_each(&mut |v| all.push(v)));
+                        all
+                    },
+                )?;
                 list.into_pyobject(py)
             }
             SliceOrInt::Int(idx) => {

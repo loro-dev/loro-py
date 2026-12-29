@@ -74,11 +74,19 @@ maturin develop
 - An exception raised in a callback reaches the caller as it is. It used to become a
   `pyo3_runtime.PanicException`, so Ctrl-C in a callback did not raise `KeyboardInterrupt`.
   The operation is completed and the other subscribers are called before it is raised.
+  It is raised by the call that ran the callback. That is not always the call that made the
+  edit: a commit inside a callback leaves its events to the call around it, and a thread can
+  deliver the events of another one. If several callbacks of one call raise, the first
+  exception is raised and the others go to `sys.unraisablehook`. If the call itself fails too,
+  its error is the `__context__` of the exception.
 - `UndoManager.set_on_push()` can be used: `UndoItemMeta`, `CursorWithPos` and
   `AbsolutePosition` are exported and have constructors, and the callback may return `None`.
 - Values nested more than 1000 levels deep, such as a list that contains itself, raise
   `RecursionError`. They used to crash the process. Deeper values of other clients can be read
   up to 2000 levels.
+- Slices of `LoroList` and `LoroMovableList` no longer mix versions while another thread edits
+  the list, and printing an event or a `DiffBatch` with a deeply nested value no longer
+  crashes the process.
 - Fix more deadlocks between threads and callbacks: `export_json_updates`, `create_at`,
   `get_or_create_container`, `cmp_frontiers`, `find_id_spans_between` and indexing a list kept
   the GIL while they waited for the document.

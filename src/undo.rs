@@ -1,6 +1,6 @@
 use pyo3::prelude::*;
 
-use crate::gil::{core, quick, Callback, Handle};
+use crate::gil::{core, quick, try_core, Callback, Handle};
 use crate::{
     container::Cursor,
     doc::{AbsolutePosition, CounterSpan, LoroDoc},
@@ -35,12 +35,12 @@ impl UndoManager {
     }
 
     pub fn undo(&self) -> PyLoroResult<bool> {
-        Ok(core(|| self.0.undo())??)
+        Ok(try_core(|| self.0.undo())?)
     }
 
     /// Redo the last change made by the peer.
     pub fn redo(&self) -> PyLoroResult<bool> {
-        Ok(core(|| self.0.redo())??)
+        Ok(try_core(|| self.0.redo())?)
     }
 
     /// How many times the undo manager can undo.
@@ -55,7 +55,7 @@ impl UndoManager {
 
     /// Record a new checkpoint.
     pub fn record_new_checkpoint(&self) -> PyLoroResult<()> {
-        Ok(core(|| self.0.record_new_checkpoint())??)
+        Ok(try_core(|| self.0.record_new_checkpoint())?)
     }
 
     /// Whether the undo manager can undo.
@@ -179,7 +179,7 @@ impl UndoManager {
     /// we split the undo item and close the group. If there are no conflict
     /// in changed container ids we continue the group merge.
     pub fn group_start(&self) -> PyLoroResult<()> {
-        Ok(core(|| self.0.group_start())??)
+        Ok(try_core(|| self.0.group_start())?)
     }
 
     /// Ends the current group, calling UndoManager::undo() after this will

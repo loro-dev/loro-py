@@ -6,7 +6,7 @@ use pyo3::{
 };
 use std::{borrow::Cow, collections::HashSet, fmt::Display, ops::ControlFlow, sync::Arc};
 
-use crate::gil::{core, quick, Callback, Handle};
+use crate::gil::{core, quick, try_core, Callback, Handle};
 use crate::{
     container::{
         Container, Cursor, LoroCounter, LoroList, LoroMap, LoroMovableList, LoroText, LoroTree,
@@ -81,7 +81,7 @@ impl LoroDoc {
     ///
     /// The created doc will only contain the history before the specified frontiers.
     pub fn fork_at(&self, frontiers: &Frontiers) -> PyLoroResult<Self> {
-        let new_doc = core(|| self.doc.fork_at(&frontiers.into()))??;
+        let new_doc = try_core(|| self.doc.fork_at(&frontiers.into()))?;
         Ok(Self {
             doc: new_doc.into(),
         })
@@ -231,7 +231,7 @@ impl LoroDoc {
     /// > recorded in the `OpLog` without being applied to the `DocState`.
     #[inline]
     pub fn attach(&self) -> PyLoroResult<()> {
-        Ok(core(|| self.doc.try_attach())??)
+        Ok(try_core(|| self.doc.try_attach())?)
     }
 
     /// Checkout the `DocState` to a specific version.
@@ -244,7 +244,7 @@ impl LoroDoc {
     /// You should call `attach` to attach the `DocState` to the latest version of `OpLog`.
     #[inline]
     pub fn checkout(&self, frontiers: &Frontiers) -> PyLoroResult<()> {
-        core(|| self.doc.checkout(&frontiers.into()))??;
+        try_core(|| self.doc.checkout(&frontiers.into()))?;
         Ok(())
     }
 
@@ -258,7 +258,7 @@ impl LoroDoc {
     /// This has the same effect as `attach`.
     #[inline]
     pub fn checkout_to_latest(&self) -> PyLoroResult<()> {
-        Ok(core(|| self.doc.try_checkout_to_latest())??)
+        Ok(try_core(|| self.doc.try_checkout_to_latest())?)
     }
 
     /// Compare the frontiers with the current OpLog's version.
@@ -297,7 +297,7 @@ impl LoroDoc {
     #[inline]
     pub fn import_batch(&self, bytes: Vec<Bound<'_, PyBytes>>) -> PyLoroResult<ImportStatus> {
         let vec_bytes: Vec<Vec<u8>> = bytes.into_iter().map(|b| b.as_bytes().to_vec()).collect();
-        let status = core(|| self.doc.import_batch(&vec_bytes))??;
+        let status = try_core(|| self.doc.import_batch(&vec_bytes))?;
         Ok(ImportStatus::from(status))
     }
 
@@ -311,7 +311,7 @@ impl LoroDoc {
         bytes: Vec<Bound<'_, PyBytes>>,
     ) -> PyLoroResult<ImportBatchDetail> {
         let vec_bytes: Vec<Vec<u8>> = bytes.into_iter().map(|b| b.as_bytes().to_vec()).collect();
-        Ok(core(|| self.doc.import_batch_detailed(&vec_bytes))??.into())
+        Ok(try_core(|| self.doc.import_batch_detailed(&vec_bytes))?.into())
     }
 
     /// Get a [LoroMovableList] by container id.
@@ -529,7 +529,7 @@ impl LoroDoc {
     #[inline]
     pub fn import(&self, bytes: Bound<'_, PyBytes>) -> PyLoroResult<ImportStatus> {
         let bytes = bytes.as_bytes();
-        let status = core(|| self.doc.import(bytes))??;
+        let status = try_core(|| self.doc.import(bytes))?;
         Ok(ImportStatus::from(status))
     }
 
@@ -544,7 +544,7 @@ impl LoroDoc {
         origin: &str,
     ) -> PyLoroResult<ImportStatus> {
         let bytes = bytes.as_bytes();
-        let status = core(|| self.doc.import_with(bytes, origin))??;
+        let status = try_core(|| self.doc.import_with(bytes, origin))?;
         Ok(ImportStatus::from(status))
     }
 
@@ -553,7 +553,7 @@ impl LoroDoc {
     /// only supports backward compatibility but not forward compatibility.
     #[inline]
     pub fn import_json_updates(&self, json: String) -> PyLoroResult<ImportStatus> {
-        let status = core(|| self.doc.import_json_updates(json))??;
+        let status = try_core(|| self.doc.import_json_updates(json))?;
         Ok(ImportStatus::from(status))
     }
 
@@ -565,10 +565,10 @@ impl LoroDoc {
         start_vv: VersionVector,
         end_vv: VersionVector,
     ) -> PyLoroResult<String> {
-        let json = core(|| {
+        let json = try_core(|| {
             self.doc
                 .export_json_updates(&start_vv.into(), &end_vv.into())
-        })??;
+        })?;
         serde_json::to_string(&json).map_err(|error| PyLoroError::Error(error.to_string()))
     }
 
@@ -719,7 +719,7 @@ impl LoroDoc {
     #[inline]
     #[pyo3(name = "peer_id")]
     pub fn set_peer_id(&self, peer: PeerID) -> PyLoroResult<()> {
-        core(|| self.doc.set_peer_id(peer))??;
+        try_core(|| self.doc.set_peer_id(peer))?;
         Ok(())
     }
 
@@ -887,7 +887,7 @@ impl LoroDoc {
     /// ```
     #[inline]
     pub fn get_cursor_pos(&self, cursor: Cursor) -> PyLoroResult<PosQueryResult> {
-        let result = core(|| self.doc.get_cursor_pos(&cursor.into()))??;
+        let result = try_core(|| self.doc.get_cursor_pos(&cursor.into()))?;
         Ok(result.into())
     }
 
@@ -932,7 +932,7 @@ impl LoroDoc {
 
     /// Export the document in the given mode.
     pub fn export(&self, mode: ExportMode) -> PyLoroResult<Cow<'_, [u8]>> {
-        let ans = core(|| self.doc.export(mode.into()))??;
+        let ans = try_core(|| self.doc.export(mode.into()))?;
         Ok(Cow::Owned(ans))
     }
 
@@ -942,7 +942,7 @@ impl LoroDoc {
     /// consistent snapshot, then restore the snapshot before importing these bytes.
     /// This does not commit local edits or consume pending updates.
     pub fn export_pending_updates(&self) -> PyLoroResult<Option<Cow<'_, [u8]>>> {
-        Ok(core(|| self.doc.export_pending_updates())??.map(Cow::Owned))
+        Ok(try_core(|| self.doc.export_pending_updates())?.map(Cow::Owned))
     }
 
     // /// Analyze the container info of the doc
@@ -1014,14 +1014,14 @@ impl LoroDoc {
         callback: Py<PyAny>,
     ) -> PyLoroResult<Subscription> {
         let callback = Callback::new(callback);
-        let subscription = core(|| {
+        let subscription = try_core(|| {
             self.doc.subscribe_jsonpath(
                 path,
                 Arc::new(move || {
                     callback.call(|| (), |_| Ok(()));
                 }),
             )
-        })??;
+        })?;
         Ok(subscription.into())
     }
 
@@ -1045,7 +1045,7 @@ impl LoroDoc {
     pub fn travel_change_ancestors(&self, ids: Vec<ID>, cb: Py<PyAny>) -> PyLoroResult<()> {
         let cb = Callback::new(cb);
         let ids: Vec<loro::ID> = ids.into_iter().map(|id| id.into()).collect();
-        core(|| {
+        try_core(|| {
             self.doc.travel_change_ancestors(&ids, &mut |meta| {
                 let stop = cb
                     .call(|| (ChangeMeta::from(meta),), |b| b.extract::<bool>())
@@ -1056,7 +1056,7 @@ impl LoroDoc {
                     ControlFlow::Continue(())
                 }
             })
-        })??;
+        })?;
         Ok(())
     }
 
@@ -1090,7 +1090,7 @@ impl LoroDoc {
     /// state and the target state, and apply the diff to the current state.
     #[inline]
     pub fn revert_to(&self, version: &Frontiers) -> PyLoroResult<()> {
-        core(|| self.doc.revert_to(&version.into()))??;
+        try_core(|| self.doc.revert_to(&version.into()))?;
         Ok(())
     }
 
@@ -1099,14 +1099,14 @@ impl LoroDoc {
     /// Internally, it will apply the diff to the current state.
     #[inline]
     pub fn apply_diff(&self, diff: DiffBatch) -> PyLoroResult<()> {
-        core(|| self.doc.apply_diff(diff.into()))??;
+        try_core(|| self.doc.apply_diff(diff.into()))?;
         Ok(())
     }
 
     /// Calculate the diff between two versions
     #[inline]
     pub fn diff(&self, a: &Frontiers, b: &Frontiers) -> PyLoroResult<DiffBatch> {
-        let ans = core(|| self.doc.diff(&a.into(), &b.into()))??;
+        let ans = try_core(|| self.doc.diff(&a.into(), &b.into()))?;
         Ok(ans.into())
     }
 
@@ -1124,7 +1124,7 @@ impl LoroDoc {
         from: &Frontiers,
         to: &Frontiers,
     ) -> PyLoroResult<VersionVectorDiff> {
-        let diff = core(|| self.doc.try_find_id_spans_between(&from.into(), &to.into()))??;
+        let diff = try_core(|| self.doc.try_find_id_spans_between(&from.into(), &to.into()))?;
         Ok(diff.into())
     }
 
@@ -1209,7 +1209,7 @@ impl LoroDoc {
     /// The deletions are ordinary operations that sync to other peers; hiding the root is
     /// local to this document. The history keeps the original operations.
     pub fn try_delete_root_container(&self, cid: ContainerID) -> PyLoroResult<()> {
-        Ok(core(|| self.doc.try_delete_root_container(cid.into()))??)
+        Ok(try_core(|| self.doc.try_delete_root_container(cid.into()))?)
     }
 
     /// Redacts sensitive content in JSON updates within the specified version range.

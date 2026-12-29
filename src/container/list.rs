@@ -7,7 +7,10 @@ use pyo3::{
     BoundObject,
 };
 
-use crate::container::utils::{py_any_to_loro_values, slice_indices_positions, SliceOrInt};
+use crate::container::utils::{
+    py_any_to_loro_values, read_slice, slice_indices_positions, SliceOrInt,
+};
+use crate::convert::{is_too_deep_for_python, too_deep};
 use crate::gil::{core, quick, Callback, Handle};
 use crate::{
     doc::LoroDoc,
@@ -85,6 +88,13 @@ impl LoroList {
     /// Pop the last element of the list.
     #[inline]
     pub fn pop(&self) -> PyLoroResult<Option<LoroValue>> {
+        // An error after the element is deleted would lose it.
+        let last = quick(|| self.0.len().checked_sub(1).and_then(|i| self.0.get(i)));
+        if let Some(loro::ValueOrContainer::Value(last)) = last {
+            if is_too_deep_for_python(&last) {
+                return Err(too_deep().into());
+            }
+        }
         let ans = quick(|| self.0.pop())?.map(LoroValue::from);
         Ok(ans)
     }
@@ -125,18 +135,17 @@ impl LoroList {
     ) -> PyResult<Bound<'py, PyAny>> {
         match index {
             SliceOrInt::Slice(slice) => {
-                let indices = slice.indices(quick(|| self.0.len()) as isize)?;
-                let mut i = indices.start;
-                let mut list: Vec<ValueOrContainer> = Vec::with_capacity(indices.slicelength);
-
-                for _ in 0..indices.slicelength {
-                    list.push(
-                        quick(|| self.0.get(i as usize))
-                            .ok_or(PyIndexError::new_err("index out of range"))?
-                            .into(),
-                    );
-                    i += indices.step;
-                }
+                let list = read_slice(
+                    &slice,
+                    &*self.0,
+                    |list| quick(|| list.len()),
+                    |list, i| quick(|| list.get(i)),
+                    |list| {
+                        let mut all = Vec::new();
+                        quick(|| list.for_each(&mut |v| all.push(v)));
+                        all
+                    },
+                )?;
                 list.into_pyobject(py)
             }
             SliceOrInt::Int(idx) => {

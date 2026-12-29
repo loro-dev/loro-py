@@ -66,8 +66,32 @@ const MAX_DEPTH: usize = 1000;
 /// a thread with a 512 KB stack (the default on macOS), a dict 4800 levels deep ended the process.
 const MAX_DEPTH_TO_PYTHON: usize = 2000;
 
-fn too_deep() -> PyErr {
+pub fn too_deep() -> PyErr {
     PyRecursionError::new_err("LoroValue is nested too deeply or contains itself")
+}
+
+fn is_nested_deeper_than(value: &loro::LoroValue, limit: usize) -> bool {
+    let mut open = vec![(value, 0)];
+    while let Some((value, depth)) = open.pop() {
+        match value {
+            loro::LoroValue::List(_) | loro::LoroValue::Map(_) if depth == limit => return true,
+            loro::LoroValue::List(list) => open.extend(list.iter().map(|v| (v, depth + 1))),
+            loro::LoroValue::Map(map) => open.extend(map.values().map(|v| (v, depth + 1))),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether [`loro_value_to_pyobject`] rejects the value.
+pub fn is_too_deep_for_python(value: &loro::LoroValue) -> bool {
+    is_nested_deeper_than(value, MAX_DEPTH_TO_PYTHON)
+}
+
+/// Whether to print a placeholder for the value: `Debug` recurses, so a deeper value can use up
+/// the stack.
+pub fn is_too_deep_to_print(value: &loro::LoroValue) -> bool {
+    is_nested_deeper_than(value, 100)
 }
 
 /// A list or a map whose items are being converted. The conversions keep these in a `Vec`
@@ -77,7 +101,7 @@ enum Incoming<'py> {
     /// Its converted items tell which one is next.
     List(Bound<'py, PyList>, Vec<loro::LoroValue>),
     Map(
-        std::vec::IntoIter<(String, Bound<'py, PyAny>)>,
+        Entries<'py>,
         /// The key of the item that is being converted.
         String,
         FxHashMap<String, loro::LoroValue>,
@@ -96,13 +120,11 @@ pub fn pyobject_to_loro_value(obj: &Bound<'_, PyAny>) -> PyResult<loro::LoroValu
                 }
                 let mut container = match next.cast::<PyList>() {
                     Ok(list) => Incoming::List(list.clone(), Vec::with_capacity(list.len())),
-                    Err(_) => Incoming::Map(
-                        entries(&next)?.into_iter(),
-                        String::new(),
-                        FxHashMap::default(),
-                    ),
+                    Err(_) => {
+                        Incoming::Map(Entries::new(&next)?, String::new(), FxHashMap::default())
+                    }
                 };
-                match container.next_item() {
+                match container.next_item()? {
                     Some(item) => {
                         open.push(container);
                         next = item;
@@ -118,7 +140,7 @@ pub fn pyobject_to_loro_value(obj: &Bound<'_, PyAny>) -> PyResult<loro::LoroValu
                 return Ok(value);
             };
             container.add(value);
-            if let Some(item) = container.next_item() {
+            if let Some(item) = container.next_item()? {
                 break item;
             }
             value = open.pop().expect("it has a last item").finish();
@@ -127,13 +149,21 @@ pub fn pyobject_to_loro_value(obj: &Bound<'_, PyAny>) -> PyResult<loro::LoroValu
 }
 
 impl<'py> Incoming<'py> {
-    fn next_item(&mut self) -> Option<Bound<'py, PyAny>> {
+    fn next_item(&mut self) -> PyResult<Option<Bound<'py, PyAny>>> {
         match self {
-            Self::List(list, values) => list.get_item(values.len()).ok(),
+            Self::List(list, values) => Ok(list.get_item(values.len()).ok()),
             Self::Map(entries, current, _) => {
-                let (key, value) = entries.next()?;
-                *current = key;
-                Some(value)
+                let Some((key, value)) = entries.next()? else {
+                    return Ok(None);
+                };
+                *current =
+                    match key.cast::<PyString>() {
+                        Ok(key) => key.to_string(),
+                        Err(_) => return Err(PyTypeError::new_err(
+                            "only dict with string keys is supported for converting to LoroValue",
+                        )),
+                    };
+                Ok(Some(value))
             }
         }
     }
@@ -192,27 +222,33 @@ fn scalar_to_loro_value(obj: &Bound<'_, PyAny>) -> PyResult<Option<loro::LoroVal
     Err(PyTypeError::new_err("Invalid LoroValue"))
 }
 
-/// The entries of a dict or another mapping.
-fn entries<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Vec<(String, Bound<'py, PyAny>)>> {
-    let key_name = |key: Bound<'py, PyAny>| match key.cast::<PyString>() {
-        Ok(key) => Ok(key.to_string()),
-        Err(_) => Err(PyTypeError::new_err(
-            "only dict with string keys is supported for converting to LoroValue",
-        )),
-    };
-    if let Ok(dict) = obj.cast::<PyDict>() {
-        return dict
-            .iter()
-            .map(|(key, value)| Ok((key_name(key)?, value)))
-            .collect();
+/// The entries of a dict or another mapping that are left.
+enum Entries<'py> {
+    Dict(std::vec::IntoIter<(Bound<'py, PyAny>, Bound<'py, PyAny>)>),
+    /// A mapping can compute its values, and reuse one object for all of them. So get a value
+    /// only when the one before it has been converted.
+    Mapping(Bound<'py, PyMapping>, std::vec::IntoIter<Bound<'py, PyAny>>),
+}
+
+impl<'py> Entries<'py> {
+    fn new(obj: &Bound<'py, PyAny>) -> PyResult<Self> {
+        if let Ok(dict) = obj.cast::<PyDict>() {
+            return Ok(Self::Dict(dict.iter().collect::<Vec<_>>().into_iter()));
+        }
+        let mapping = obj.cast::<PyMapping>()?;
+        let keys: Vec<_> = mapping.keys()?.iter().collect();
+        Ok(Self::Mapping(mapping.clone(), keys.into_iter()))
     }
-    let mapping = obj.cast::<PyMapping>()?;
-    let mut entries = Vec::new();
-    for key in mapping.keys()? {
-        let value = mapping.get_item(&key)?;
-        entries.push((key_name(key)?, value));
+
+    fn next(&mut self) -> PyResult<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
+        match self {
+            Self::Dict(entries) => Ok(entries.next()),
+            Self::Mapping(mapping, keys) => keys
+                .next()
+                .map(|key| Ok((key.clone(), mapping.get_item(&key)?)))
+                .transpose(),
+        }
     }
-    Ok(entries)
 }
 
 /// Like [`Incoming`]. Each has the items that are left.

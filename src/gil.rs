@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::err::PyLoroError;
 use pyo3::{call::PyCallArgs, marker::Ungil, prelude::*};
 
 /// Calls into the core that do not hold the GIL all the time.
@@ -202,6 +203,28 @@ pub fn core<T: Ungil>(f: impl FnOnce() -> T + Ungil) -> PyResult<T> {
     match raised.finish() {
         Some(error) => Err(error),
         None => Ok(result),
+    }
+}
+
+/// [`core`] for an operation that can fail itself. If a callback raised too, this raises the
+/// exception of the callback, such as a `KeyboardInterrupt`, with the error as its context.
+pub fn try_core<T: Send, E: Send + Into<PyLoroError>>(
+    f: impl FnOnce() -> Result<T, E> + Ungil,
+) -> PyResult<T> {
+    let raised = Raised::collect();
+    let result = enter(true, f);
+    match (raised.finish(), result) {
+        (None, result) => result.map_err(|e| e.into().into()),
+        (Some(error), Ok(_)) => Err(error),
+        (Some(error), Err(context)) => Err(Python::attach(|py| {
+            let context: PyErr = context.into().into();
+            // It has a context if it was raised while handling another exception.
+            let raised = error.value(py);
+            if raised.getattr("__context__").is_ok_and(|c| c.is_none()) {
+                let _ = raised.setattr("__context__", context.value(py));
+            }
+            error
+        })),
     }
 }
 

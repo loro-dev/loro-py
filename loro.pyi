@@ -21,8 +21,10 @@ Container = typing.Union[
 ContainerId = typing.Union[str, ContainerID]
 
 class AbsolutePosition:
-    pos: int
-    side: Side
+    @property
+    def pos(self) -> int: ...
+    @property
+    def side(self) -> Side: ...
     def __new__(cls, pos: int, side: Side): ...
 
 class Awareness:
@@ -2405,15 +2407,19 @@ class TreeNode:
     index: int
 
 class UndoItemMeta:
-    value: LoroValue
-    cursors: list[CursorWithPos]
+    @property
+    def value(self) -> LoroValue: ...
+    @property
+    def cursors(self) -> list[CursorWithPos]: ...
     def __new__(
         cls, value: LoroValue = None, cursors: typing.Sequence[CursorWithPos] = ()
     ): ...
 
 class CursorWithPos:
-    cursor: Cursor
-    pos: AbsolutePosition
+    @property
+    def cursor(self) -> Cursor: ...
+    @property
+    def pos(self) -> AbsolutePosition: ...
     def __new__(cls, cursor: Cursor, pos: AbsolutePosition): ...
 
 class UndoManager:
@@ -2528,7 +2534,8 @@ class UndoManager:
         r"""
         Set the listener for push events.
         The listener will be called when a new undo/redo item is pushed into the stack.
-        The `UndoItemMeta` it returns, if any, is passed to the `on_pop` listener.
+        The `UndoItemMeta` it returns, if any, is passed to the `on_pop` listener. That one gets
+        an empty `UndoItemMeta` if another thread pops the item before this listener returns.
         """
         ...
 

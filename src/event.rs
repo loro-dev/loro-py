@@ -1,3 +1,4 @@
+use crate::convert::is_too_deep_to_print;
 use crate::gil::{core, core_in_drop};
 use crate::value::{ContainerID, LoroValue, TreeID, TreeParentId, ValueOrContainer};
 use pyo3::prelude::*;
@@ -460,8 +461,37 @@ impl Subscription {
 #[derive(Debug, Clone, Default)]
 pub struct DiffBatch(loro::event::DiffBatch);
 
+fn is_value_too_deep_to_print(value: &loro::ValueOrContainer) -> bool {
+    matches!(value, loro::ValueOrContainer::Value(value) if is_too_deep_to_print(value))
+}
+
 impl fmt::Display for DiffBatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let is_too_deep = self.0.iter().any(|(_, diff)| match diff {
+            loro::event::Diff::List(items) => items.iter().any(|item| match item {
+                loro::event::ListDiffItem::Insert { insert, .. } => {
+                    insert.iter().any(is_value_too_deep_to_print)
+                }
+                _ => false,
+            }),
+            loro::event::Diff::Map(map) => map
+                .updated
+                .values()
+                .flatten()
+                .any(is_value_too_deep_to_print),
+            loro::event::Diff::Text(items) => items.iter().any(|item| match item {
+                loro::TextDelta::Retain { attributes, .. }
+                | loro::TextDelta::Insert { attributes, .. } => attributes
+                    .iter()
+                    .flat_map(|attributes| attributes.values())
+                    .any(is_too_deep_to_print),
+                _ => false,
+            }),
+            _ => false,
+        });
+        if is_too_deep {
+            return write!(f, "DiffBatch(..)");
+        }
         write!(f, "DiffBatch({:?})", self.0)
     }
 }

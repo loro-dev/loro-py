@@ -120,23 +120,35 @@ def test_for_each_and_travel_stop_at_an_exception():
         assert len(calls) == 1
 
 
-def test_undo_listeners_and_ephemeral_store():
+@pytest.mark.parametrize("listener", ["set_on_push", "set_on_pop"])
+def test_undo_listeners(listener):
     doc = new_doc()
     undo = UndoManager(doc)
-    undo.set_on_push(boom)
-    with pytest.raises(Boom):
-        edit(doc)
-    undo.set_on_pop(boom)
+    edit(doc)
+    getattr(undo, listener)(boom)
+    # The undo pops the edit and pushes the step for the redo.
     with pytest.raises(Boom):
         undo.undo()
     assert doc.get_text("t").to_string() == "a"
 
+
+@pytest.mark.parametrize("subscribe", ["subscribe", "subscribe_local_updates"])
+def test_ephemeral_store(subscribe):
     store = EphemeralStore(1000)
-    subscriptions = [store.subscribe(boom), store.subscribe_local_updates(boom)]
+    subscription = getattr(store, subscribe)(boom)
     with pytest.raises(Boom):
         store.set("k", 1)
     assert store.get("k") == 1
-    del subscriptions
+    del subscription
+
+
+def test_an_error_of_the_call_is_the_context_of_the_exception():
+    doc = new_doc()
+    doc.subscribe_root(boom).detach()
+    doc.get_text("t").insert(0, "b")
+    with pytest.raises(Boom) as raised:  # The import commits the edit first.
+        doc.import_(b"bad")
+    assert "Decode" in str(raised.value.__context__)
 
 
 def test_a_nested_call_raises_in_the_callback_that_made_it():
@@ -255,6 +267,7 @@ t = threading.Thread(target=check); t.start(); t.join()
     result = subprocess.run(
         [sys.executable, "-c", script], stdout=subprocess.PIPE, timeout=60
     )
+    assert result.returncode == 0
     assert result.stdout.split() == [b"ok", b"ok"]
 
 
@@ -292,6 +305,7 @@ t = threading.Thread(target=check); t.start(); t.join()
         stdout=subprocess.PIPE,
         timeout=60,
     )
+    assert result.returncode == 0
     assert result.stdout.split() == [str(depth > 2000).encode(), b"True"]
 
 
@@ -322,22 +336,41 @@ def test_an_exception_while_the_last_handle_is_dropped(last, monkeypatch):
 
 def test_the_exception_goes_to_the_thread_that_ran_the_callback():
     doc = new_doc()
-    subscription = doc.subscribe_root(boom)
-    raised = []
+    ran, raised, errors = [], [], []
+
+    def fail(_event):
+        error = Boom()
+        ran.append((threading.get_ident(), error))
+        raise error
+
+    subscription = doc.subscribe_root(fail)
 
     def work():
         for _ in range(100):
             doc.get_text("t").insert(0, "x")
             try:
                 doc.commit()
-            except Boom:
-                raised.append(1)
+            except Boom as error:
+                raised.append((threading.get_ident(), error))
+            except BaseException as error:
+                errors.append(error)
 
     threads = [threading.Thread(target=work) for _ in range(4)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    hook, printed = sys.unraisablehook, []
+    sys.unraisablehook = lambda e: printed.append((threading.get_ident(), e.exc_value))
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        sys.unraisablehook = hook
+    assert not errors
+    # A commit can run the callback for the events of other threads too. It raises the first
+    # exception and prints the others.
     assert raised
+    assert sorted((t, id(e)) for t, e in raised + printed) == sorted(
+        (t, id(e)) for t, e in ran
+    )
     subscription.unsubscribe()
     edit(doc)
