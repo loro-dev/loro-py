@@ -68,7 +68,10 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     /// Which shard of [`IN_CORE`] this thread uses.
-    static SHARD: usize = NEXT_SHARD.fetch_add(1, SeqCst) % SHARDS;
+    static SHARD: usize = match SHARDS {
+        1 => 0,
+        shards => NEXT_SHARD.fetch_add(1, SeqCst) % shards,
+    };
     /// The part of [`IN_CORE`] that is this thread's. More than one if a callback calls Loro.
     static OWN_IN_CORE: Cell<usize> = const { Cell::new(0) };
     /// The part of [`FORKING`] that is this thread's.
