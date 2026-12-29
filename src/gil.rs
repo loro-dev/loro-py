@@ -207,7 +207,8 @@ pub fn core<T: Ungil>(f: impl FnOnce() -> T + Ungil) -> PyResult<T> {
 }
 
 /// [`core`] for an operation that can fail itself. If a callback raised too, this raises the
-/// exception of the callback, such as a `KeyboardInterrupt`, with the error as its context.
+/// exception of the callback, such as a `KeyboardInterrupt`. The error of the operation is
+/// then at the end of its `__context__` chain.
 pub fn try_core<T: Send, E: Send + Into<PyLoroError>>(
     f: impl FnOnce() -> Result<T, E> + Ungil,
 ) -> PyResult<T> {
@@ -218,10 +219,16 @@ pub fn try_core<T: Send, E: Send + Into<PyLoroError>>(
         (Some(error), Ok(_)) => Err(error),
         (Some(error), Err(context)) => Err(Python::attach(|py| {
             let context: PyErr = context.into().into();
-            // It has a context if it was raised while handling another exception.
-            let raised = error.value(py);
-            if raised.getattr("__context__").is_ok_and(|c| c.is_none()) {
-                let _ = raised.setattr("__context__", context.value(py));
+            let mut last = error.value(py).clone().into_any();
+            // Python code can make the chain a cycle.
+            for _ in 0..100 {
+                match last.getattr("__context__") {
+                    Ok(next) if !next.is_none() => last = next,
+                    _ => {
+                        let _ = last.setattr("__context__", context.value(py));
+                        break;
+                    }
+                }
             }
             error
         })),
@@ -285,6 +292,13 @@ impl<T: Send> Drop for Handle<T> {
         let inner = unsafe { ManuallyDrop::take(&mut self.0) };
         core_in_drop(move || drop(inner));
     }
+}
+
+/// Run `f`, which makes several [`quick`] calls into the core, without another thread in between.
+/// `None` if another thread is in a call: then this one must let it have the GIL.
+pub fn if_alone<T>(_py: Python<'_>, f: impl FnOnce() -> T) -> Option<T> {
+    // The GIL is held, so no thread can start a call meanwhile. `f` must not run Python code.
+    (IN_CORE.load(SeqCst) == OWN_IN_CORE.get()).then(f)
 }
 
 /// Call into the core for an operation that never commits, emits events or runs a callback,

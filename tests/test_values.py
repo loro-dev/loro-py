@@ -71,48 +71,200 @@ print("ok")
     assert result.stdout.split() == [b"ok"]
 
 
-@pytest.mark.parametrize("kind", ["list", "movable_list"])
-def test_a_slice_does_not_mix_versions(kind):
-    doc = LoroDoc()
-    items = getattr(doc, "get_" + kind)("l")
-    for i in range(300):
-        items.push(i)
-    stop, errors = threading.Event(), []
-    # Reads let other threads run while a callback is running.
-    entered = threading.Event()
+KINDS = pytest.mark.parametrize("kind", ["list", "movable_list"])
+
+
+def run_during_a_callback(doc, *targets):
+    """Run each target in a thread. Calls let other threads run while a callback is running."""
+    entered, stop, errors = threading.Event(), threading.Event(), []
     subscription = doc.subscribe_root(lambda _: (entered.set(), stop.wait(60)))
 
-    def insert():
-        n = 300
-        while not stop.is_set():
-            items.insert(0, n)
-            items.delete(len(items) - 1, 1)
-            n += 1
-
-    def read():
+    def run(target):
         try:
-            for _ in range(100):
-                values = [v.value for v in items[:]]
-                assert len(set(values)) == len(values) and len(values) in (300, 301)
+            target()
         except BaseException as error:
             errors.append(error)
-        stop.set()
 
-    threads = [threading.Thread(target=target) for target in (insert, read)]
+    threads = [threading.Thread(target=run, args=(target,)) for target in targets]
     interval = sys.getswitchinterval()
     sys.setswitchinterval(1e-5)
     try:
         committer = threading.Thread(target=doc.commit)
         committer.start()
-        entered.wait()
+        assert entered.wait(60)
         for thread in threads:
             thread.start()
-        for thread in [*threads, committer]:
-            thread.join()
+        for thread in threads:
+            thread.join(60)
+            assert not thread.is_alive()
     finally:
+        stop.set()
         sys.setswitchinterval(interval)
-    assert not errors
+    committer.join()
     subscription.unsubscribe()
+    assert not errors, errors
+
+
+@KINDS
+def test_a_slice_does_not_mix_versions(kind):
+    doc = LoroDoc()
+    items = getattr(doc, "get_" + kind)("l")
+    for i in range(300):
+        items.push(i)
+    done, inserted = threading.Event(), []
+
+    def insert():
+        while not done.is_set():
+            items.insert(0, 300 + len(inserted))
+            items.delete(len(items) - 1, 1)
+            inserted.append(1)
+
+    def read():
+        try:
+            while len(inserted) < 200:
+                values = [v.value for v in items[:]]
+                assert len(set(values)) == len(values) and len(values) in (300, 301)
+        finally:
+            done.set()
+
+    run_during_a_callback(doc, insert, read)
+
+
+@KINDS
+def test_a_slice_does_not_mix_versions_that_are_checked_out(kind):
+    size = 2000  # a read takes longer than two checkouts
+    doc = LoroDoc()
+    items = getattr(doc, "get_" + kind)("l")
+    for i in range(size):
+        items.push(i)
+    doc.commit()
+    old = doc.state_frontiers
+    items.insert(0, -1)
+    items.delete(size, 1)
+    doc.commit()
+    new = doc.state_frontiers
+    done, checkouts = threading.Event(), []
+
+    def checkout():
+        while not done.is_set():
+            doc.checkout(old)
+            doc.checkout(new)
+            checkouts.append(1)
+
+    def read():
+        try:
+            while len(checkouts) < 300:
+                values = [v.value for v in items[:]]
+                assert values in (list(range(size)), list(range(-1, size - 1)))
+        finally:
+            done.set()
+
+    # In 1.21.3 a checkout waits until no callback of its document runs, so use another one.
+    run_during_a_callback(busy_doc(), checkout, read)
+
+
+def set_first(items, value):
+    items[0] = value
+
+
+def set_first_slice(items, value):
+    items[:1] = [value]
+
+
+def set_first_extended_slice(items, value):
+    items[:1:2] = [value]
+
+
+ASSIGNMENTS = pytest.mark.parametrize(
+    "assign", [set_first, set_first_slice, set_first_extended_slice]
+)
+
+
+@pytest.mark.xfail(
+    strict=False, reason="edits of other threads can get into `apply_diff` in the 1.21.3 core"
+)
+@KINDS
+@ASSIGNMENTS
+def test_threads_that_assign_the_same_item_keep_the_others(kind, assign):
+    doc = LoroDoc()
+    items = getattr(doc, "get_" + kind)("l")
+    items.push("first")
+    items.push("keep")
+
+    def write():
+        for i in range(500):
+            assign(items, i)
+
+    run_during_a_callback(doc, write, write)
+    assert items.get_value() == [499, "keep"]
+
+
+@KINDS
+@ASSIGNMENTS
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_rejected_value_does_not_delete_the_old_one(kind, assign, nested):
+    doc = LoroDoc()
+    items = getattr(doc, "get_" + kind)("l")
+    items.push(1)
+    items.push(2)
+    container = doc.get_map("m").id
+    with pytest.raises(BaseException, match="[Cc]ontainer"):
+        assign(items, [{"k": container}] if nested else container)
+    assert items.get_value() == [1, 2]
+
+
+@KINDS
+@pytest.mark.parametrize("without_doc", [False, True])
+def test_slices_are_edited_like_those_of_a_python_list(kind, without_doc):
+    slices = [slice(a, b, c) for a in (None, 0, 2, -2) for b in (None, 1, 4, -1) for c in (None, 2, -1, -2)]
+
+    def lists():
+        new = {"list": LoroList, "movable_list": LoroMovableList}[kind]
+        items = new() if without_doc else getattr(LoroDoc(), "get_" + kind)("l")
+        for i in range(6):
+            items.push(i)
+        return items, list(range(6))
+
+    def check():
+        for s in slices:
+            items, expected = lists()
+            assert [v.value for v in items[s]] == expected[s]
+            del items[s], expected[s]
+            assert items.get_value() == expected, s
+            items, expected = lists()
+            values = [10 + i for i in range(len(expected[s]))]
+            items[s] = values
+            expected[s] = values
+            assert items.get_value() == expected, s
+        items, expected = lists()
+        items[1:3] = expected[1:3] = [7, 8, 9]
+        assert items.get_value() == expected
+
+    check()
+    # Again in the way that is used while another thread is in a call.
+    run_during_a_callback(busy_doc(), check)
+
+
+def busy_doc():
+    doc = LoroDoc()
+    doc.get_text("t").insert(0, "a")
+    return doc
+
+
+@KINDS
+def test_the_index_of_a_slice_is_asked_for_once(kind):
+    items = getattr(LoroDoc(), "get_" + kind)("l")
+    items.push(1)
+    calls = []
+
+    class Start:
+        def __index__(self):
+            calls.append(1)
+            items.push(2)
+            return 0
+
+    assert [v.value for v in items[Start():]] == [1, 2]
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("new", [LoroList, LoroMovableList])

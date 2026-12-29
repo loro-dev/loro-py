@@ -151,6 +151,25 @@ def test_an_error_of_the_call_is_the_context_of_the_exception():
     assert "Decode" in str(raised.value.__context__)
 
 
+def test_the_error_of_the_call_is_added_to_an_exception_chain():
+    doc = new_doc()
+
+    def callback(_event):
+        try:
+            raise KeyError("first")
+        except KeyError as error:
+            raise Boom("second") from error
+
+    subscription = doc.subscribe_root(callback)
+    doc.get_text("t").insert(0, "a")
+    with pytest.raises(Boom, match="second") as raised:
+        doc.import_(b"bad")
+    first = raised.value.__context__
+    assert raised.value.__cause__ is first and isinstance(first, KeyError)
+    assert "Decode" in str(first.__context__)
+    subscription.unsubscribe()
+
+
 def test_a_nested_call_raises_in_the_callback_that_made_it():
     doc = new_doc()
     other = new_doc()
@@ -205,6 +224,7 @@ except KeyboardInterrupt:
     result = subprocess.run(
         [sys.executable, "-c", script], stdout=subprocess.PIPE, timeout=30
     )
+    assert result.returncode == 0
     assert result.stdout.strip() == b"interrupted"
 
 
