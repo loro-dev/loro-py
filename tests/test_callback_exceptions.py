@@ -363,6 +363,22 @@ def test_an_exception_while_the_last_handle_is_dropped(last, monkeypatch):
     sub.unsubscribe()
 
 
+def test_the_error_of_a_call_that_drops_the_last_handle():
+    lengths = []
+
+    def last_text():
+        doc = LoroDoc()
+        doc.subscribe_root(lambda event: lengths.append(len(str(event)))).detach()
+        text = doc.get_text("t")
+        text.insert(0, "abc")
+        return text
+
+    # The temporary text is dropped while the exception is on its way.
+    with pytest.raises(BaseException, match="out of bound"):
+        last_text().insert(100, "x")
+    assert len(lengths) == 1 and lengths[0] > 0
+
+
 def test_the_exception_goes_to_the_thread_that_ran_the_callback():
     doc = new_doc()
     ran, raised, errors = [], [], []

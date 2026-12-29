@@ -23,12 +23,13 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::err::PyLoroError;
-use pyo3::{call::PyCallArgs, marker::Ungil, prelude::*};
+use pyo3::{call::PyCallArgs, ffi, marker::Ungil, prelude::*};
 
 /// Calls into the core that do not hold the GIL all the time.
 static IN_CORE: AtomicUsize = AtomicUsize::new(0);
@@ -236,10 +237,27 @@ pub fn try_core<T: Send, E: Send + Into<PyLoroError>>(
 }
 
 /// [`core`] for a destructor, which cannot raise. Python prints the exception.
+// The functions that replace the deprecated ones need Python 3.12.
+#[allow(deprecated)]
 pub fn core_in_drop(f: impl FnOnce() + Ungil) {
-    if let Err(error) = core(f) {
-        Python::attach(|py| error.write_unraisable(py, None));
+    let run = || {
+        if let Err(error) = core(f) {
+            Python::attach(|py| error.write_unraisable(py, None));
+        }
+    };
+    if CALLBACKS.load(SeqCst) == 0 {
+        return run();
     }
+    // A failed call drops its temporary objects while its exception is set. A callback must
+    // not run with that, or it fails and the exception is lost.
+    Python::attach(|_py| {
+        let (mut kind, mut value, mut traceback) = (null_mut(), null_mut(), null_mut());
+        // SAFETY: the GIL is held. `PyErr_Restore` takes back the references, which may be
+        // null. `PyErr::take` does not fit: it panics for a `PanicException`.
+        unsafe { ffi::PyErr_Fetch(&mut kind, &mut value, &mut traceback) };
+        run();
+        unsafe { ffi::PyErr_Restore(kind, value, traceback) };
+    })
 }
 
 /// A handle of the core that keeps its document alive: a document, a container, an undo

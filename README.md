@@ -79,6 +79,8 @@ maturin develop
   deliver the events of another one. If several callbacks of one call raise, the first
   exception is raised and the others go to `sys.unraisablehook`. If the call itself fails too,
   its error is at the end of the `__context__` chain of the exception.
+- The error of a call is no longer replaced by a `SystemError` if the call also drops the last
+  reference to a document whose callbacks then run.
 - `UndoManager.set_on_push()` can be used: `UndoItemMeta`, `CursorWithPos` and
   `AbsolutePosition` are exported and have constructors, and the callback may return `None`.
 - Values nested more than 1000 levels deep, such as a list that contains itself, raise
