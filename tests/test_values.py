@@ -325,33 +325,35 @@ def test_a_slice_of_a_list_without_a_document(new):
         assert [v.value for v in items[s]] == list(range(5))[s]
 
 
-def test_dropping_a_handle_next_to_a_busy_thread_is_fast():
-    """Only the last handle of a document has to release the GIL, which the busy thread keeps
-    for a whole switch interval."""
+def test_dropping_a_handle_keeps_the_gil():
+    """Unless it is the last one of its document: getting the GIL back from a busy thread takes
+    a whole switch interval."""
     doc = LoroDoc()
     items = doc.get_list("l")
     items.push_container(LoroMap())
     doc.commit()
     subscription = doc.subscribe_root(lambda _: None)
-    stop = False
+    stop, turns = False, 0
 
     def work():
+        nonlocal turns
         while not stop:
-            sum(range(100))
+            turns += 1
+            time.sleep(0)
 
     thread = threading.Thread(target=work)
     interval = sys.getswitchinterval()
-    sys.setswitchinterval(0.05)
+    # From now on the thread runs only when this one releases the GIL.
+    sys.setswitchinterval(100)
     thread.start()
     try:
-        begin = time.perf_counter()
-        for _ in range(100):
+        before = turns
+        for _ in range(5000):
             items.get(0)
-        elapsed = time.perf_counter() - begin
+        during = turns - before
     finally:
         stop = True
         sys.setswitchinterval(interval)
         thread.join()
     subscription.unsubscribe()
-    # 5 s if every handle releases it.
-    assert elapsed < 2
+    assert during == 0
