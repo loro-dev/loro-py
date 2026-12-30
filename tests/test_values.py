@@ -2,6 +2,7 @@ import base64
 import re
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 import zlib
@@ -325,6 +326,7 @@ def test_a_slice_of_a_list_without_a_document(new):
         assert [v.value for v in items[s]] == list(range(5))[s]
 
 
+@pytest.mark.skipif(sysconfig.get_config_var("Py_GIL_DISABLED") == 1, reason="no GIL to keep")
 def test_dropping_a_handle_keeps_the_gil():
     """Unless it is the last one of its document: getting the GIL back from a busy thread takes
     a whole switch interval."""

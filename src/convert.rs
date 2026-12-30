@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashMap, sync::Mutex};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap, sync::Mutex};
 
 use loro::FractionalIndex;
 use pyo3::{
@@ -20,8 +20,8 @@ use crate::{
         ExportMode, IdSpan, ImportBlobMetadata, LoroDoc, PosQueryResult,
     },
     event::{
-        ContainerDiff, Diff, DiffEvent, EventTriggerKind, Index, ListDiffItem, MapDelta, PathItem,
-        Subscription, TextDelta, TreeDiff, TreeDiffItem, TreeExternalDiff,
+        Attributes, ContainerDiff, Diff, DiffEvent, EventTriggerKind, Index, ListDiffItem,
+        MapDelta, PathItem, Subscription, TextDelta, TreeDiff, TreeDiffItem, TreeExternalDiff,
     },
     undo::{CursorWithPos, UndoItemMeta, UndoOrRedo},
     value::{ContainerID, ContainerType, LoroValue, TreeID, ValueOrContainer, ID},
@@ -62,9 +62,11 @@ pub fn pyobject_to_container_id(
 /// Lists and maps in a value from Python can be nested this deep, like Python's recursion limit.
 /// Without a limit, a list that contains itself would use up the memory.
 const MAX_DEPTH: usize = 1000;
-/// Other clients can write deeper values. Python 3.13 recurses when it frees nested objects: on
-/// a thread with a 512 KB stack (the default on macOS), a dict 4800 levels deep ended the process.
-const MAX_DEPTH_TO_PYTHON: usize = 2000;
+/// Other clients can write deeper values. This is a little more than [`MAX_DEPTH`], so that what
+/// Python stored can be read together with the containers around it. Python recurses when it frees
+/// nested objects, and ends the process if the stack is too small. With a stack of 512 KB (the
+/// default of threads on macOS) that took 1800 levels on 3.14t for musl on ARM64.
+const MAX_DEPTH_TO_PYTHON: usize = 1200;
 
 pub fn too_deep() -> PyErr {
     PyRecursionError::new_err("LoroValue is nested too deeply or contains itself")
@@ -233,7 +235,13 @@ enum Entries<'py> {
 impl<'py> Entries<'py> {
     fn new(obj: &Bound<'py, PyAny>) -> PyResult<Self> {
         if let Ok(dict) = obj.cast::<PyDict>() {
-            return Ok(Self::Dict(dict.iter().collect::<Vec<_>>().into_iter()));
+            // `iter` panics if another thread changes the dict meanwhile.
+            let entries = RefCell::new(Vec::with_capacity(dict.len()));
+            dict.locked_for_each(|key, value| {
+                entries.borrow_mut().push((key, value));
+                Ok(())
+            })?;
+            return Ok(Self::Dict(entries.into_inner().into_iter()));
         }
         let mapping = obj.cast::<PyMapping>()?;
         let keys: Vec<_> = mapping.keys()?.iter().collect();
@@ -807,13 +815,13 @@ impl From<&TextDelta> for loro::TextDelta {
                 retain: *retain,
                 attributes: attributes
                     .as_ref()
-                    .map(|a| a.iter().map(|(k, v)| (k.to_string(), v.into())).collect()),
+                    .map(|a| a.0.iter().map(|(k, v)| (k.to_string(), v.into())).collect()),
             },
             TextDelta::Insert { insert, attributes } => loro::TextDelta::Insert {
                 insert: insert.to_string(),
                 attributes: attributes
                     .as_ref()
-                    .map(|a| a.iter().map(|(k, v)| (k.to_string(), v.into())).collect()),
+                    .map(|a| a.0.iter().map(|(k, v)| (k.to_string(), v.into())).collect()),
             },
             TextDelta::Delete { delete } => loro::TextDelta::Delete { delete: *delete },
         }
@@ -826,17 +834,21 @@ impl From<&loro::TextDelta> for TextDelta {
             loro::TextDelta::Retain { retain, attributes } => TextDelta::Retain {
                 retain: *retain,
                 attributes: attributes.as_ref().map(|a| {
-                    a.iter()
-                        .map(|(k, v)| (k.to_string(), v.clone().into()))
-                        .collect()
+                    Attributes(
+                        a.iter()
+                            .map(|(k, v)| (k.to_string(), v.clone().into()))
+                            .collect(),
+                    )
                 }),
             },
             loro::TextDelta::Insert { insert, attributes } => TextDelta::Insert {
                 insert: insert.to_string(),
                 attributes: attributes.as_ref().map(|a| {
-                    a.iter()
-                        .map(|(k, v)| (k.to_string(), v.clone().into()))
-                        .collect()
+                    Attributes(
+                        a.iter()
+                            .map(|(k, v)| (k.to_string(), v.clone().into()))
+                            .collect(),
+                    )
                 }),
             },
             loro::TextDelta::Delete { delete } => TextDelta::Delete { delete: *delete },

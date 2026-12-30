@@ -14,7 +14,7 @@ mod value;
 mod version;
 
 /// Python bindings for Loro
-#[pymodule(name = "loro", gil_used = true)]
+#[pymodule(name = "loro", gil_used = false)]
 fn loro_py(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     doc::register_class(m)?;
     container::register_class(m)?;

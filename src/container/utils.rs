@@ -7,7 +7,8 @@ use loro::{ContainerTrait, LoroResult, LoroValue as CoreLoroValue};
 use pyo3::{
     exceptions::PyTypeError,
     types::{
-        PyAnyMethods, PyInt, PySequence, PySequenceMethods, PySlice, PySliceIndices, PySliceMethods,
+        slice::PySliceIndices, PyAnyMethods, PyInt, PySequence, PySequenceMethods, PySlice,
+        PySliceMethods,
     },
     Bound, FromPyObject, PyAny, PyResult, Python,
 };

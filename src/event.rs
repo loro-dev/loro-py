@@ -189,16 +189,29 @@ impl fmt::Display for Diff {
     }
 }
 
+#[derive(Debug, Clone, IntoPyObject)]
+#[pyo3(transparent)]
+pub struct Attributes(pub HashMap<String, LoroValue>);
+
+impl<'py> FromPyObject<'_, 'py> for Attributes {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        // A copy, because iterating panics if another thread changes the dict meanwhile.
+        obj.cast::<PyDict>()?.copy()?.extract().map(Self)
+    }
+}
+
 #[pyclass(str, get_all, from_py_object)]
 #[derive(Debug, Clone)]
 pub enum TextDelta {
     Retain {
         retain: usize,
-        attributes: Option<HashMap<String, LoroValue>>,
+        attributes: Option<Attributes>,
     },
     Insert {
         insert: String,
-        attributes: Option<HashMap<String, LoroValue>>,
+        attributes: Option<Attributes>,
     },
     Delete {
         delete: usize,
@@ -215,7 +228,7 @@ impl fmt::Display for TextDelta {
                     retain,
                     attributes.as_ref().map_or("None".to_string(), |a| format!(
                         "{{{}}}",
-                        a.iter()
+                        a.0.iter()
                             .map(|(k, v)| format!("'{}': {:?}", k, v))
                             .collect::<Vec<_>>()
                             .join(", ")
@@ -229,7 +242,7 @@ impl fmt::Display for TextDelta {
                     insert,
                     attributes.as_ref().map_or("None".to_string(), |a| format!(
                         "{{{}}}",
-                        a.iter()
+                        a.0.iter()
                             .map(|(k, v)| format!("'{}': {:?}", k, v))
                             .collect::<Vec<_>>()
                             .join(", ")

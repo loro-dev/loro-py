@@ -292,42 +292,48 @@ t = threading.Thread(target=check); t.start(); t.join()
     assert result.stdout.split() == [b"ok", b"ok"]
 
 
-# Updates that set the key "k" of the map "m" to a dict nested this deep, written by a client
-# without a limit.
-DEEP_UPDATES = {
-    2000: "eNrtysEJgEAQQ9FkXUUQxEq0MJUFW7EOy7ALC/BsBS7iwbvXHx5kGDKlJemTYz9XxW2QZXf2+36PMpdVOeYO0aNntY7BejQhz66+tgAAAAAAAAAAwE+Fb6gzTmI=",
-    2001: "eNrtyrEJgEAUg+HkPEUQxEl0MJUDd3AHx3AgG4ew9xALe9s/fJDHI1Nakj5Zz2NT3AdZdme/7/coc1mVY+4QPXpW6xisRxPy7OprCwAAAAAAAAAA/Ff4BgM1Ti8=",
-}
+# An update that sets the key "k" of the map "m" to a dict nested 2000 levels deep, written by a
+# client without a limit.
+DEEP_UPDATE = "eNrtysEJgEAQQ9FkXUUQxEq0MJUFW7EOy7ALC/BsBS7iwbvXHx5kGDKlJemTYz9XxW2QZXf2+36PMpdVOeYO0aNntY7BejQhz66+tgAAAAAAAAAAwE+Fb6gzTmI="
 
 
-@pytest.mark.parametrize("depth", DEEP_UPDATES)
-def test_a_deep_value_of_another_client(depth):
+def test_a_deep_value_of_another_client():
     # In a subprocess: freeing a dict that is too deep ends the process.
     script = """
 import base64, sys, threading, zlib
-from loro import LoroDoc
+from loro import LoroDoc, LoroMap
 def is_too_deep(read):
     try:
         read()
     except RecursionError:
         return True
     return False
+def nested(containers):
+    # The value of the document has a level for itself, one for each map and 1000 for the dict.
+    doc = LoroDoc()
+    m = doc.get_map("m")
+    for _ in range(containers - 1):
+        m = m.insert_container("k", LoroMap())
+    value = 1
+    for _ in range(1000):
+        value = {"k": value}
+    m.insert("k", value)
+    return doc
 def check():
     doc = LoroDoc()
     doc.import_(zlib.decompress(base64.b64decode(sys.argv[1])))
     m = doc.get_map("m")
-    # The value of the whole map has one level more.
-    print(is_too_deep(lambda: m.get("k").value), is_too_deep(m.get_value), flush=True)
+    reads = [lambda: m.get("k").value, m.get_value]
+    reads += [nested(199).get_deep_value, nested(200).get_deep_value]
+    print(*map(is_too_deep, reads), flush=True)
 threading.stack_size(512 * 1024)  # like macOS
 t = threading.Thread(target=check); t.start(); t.join()
 """
     result = subprocess.run(
-        [sys.executable, "-c", script, DEEP_UPDATES[depth]],
-        stdout=subprocess.PIPE,
-        timeout=60,
+        [sys.executable, "-c", script, DEEP_UPDATE], stdout=subprocess.PIPE, timeout=60
     )
     assert result.returncode == 0
-    assert result.stdout.split() == [str(depth > 2000).encode(), b"True"]
+    assert result.stdout.split() == [b"True", b"True", b"False", b"True"]
 
 
 @pytest.mark.parametrize("last", ["doc", "container", "undo", "diff"])
