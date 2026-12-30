@@ -69,7 +69,7 @@ pip install maturin
 maturin develop
 ```
 
-## Unreleased
+## 1.21.5
 
 - Python without a GIL (free-threaded, 3.14t and later) is supported: importing loro no longer
   enables the GIL, and threads that use different documents run at the same time. Threads that
